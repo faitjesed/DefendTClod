@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target/
+/DefendTClod.exe
+
+# IDE
+/.idea/
+/.junie/
+/.vscode/
+
+# Backups
+/src-backup-*/
+
+# Personal configuration
+profiles.json
+.env
+.env.*

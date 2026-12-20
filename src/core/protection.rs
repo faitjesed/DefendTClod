@@ -1,0 +1,291 @@
+use super::{
+    config::Profile,
+    ip_monitor::{self, Observation, ProbeTarget},
+};
+use crate::platform;
+use std::{
+    net::IpAddr,
+    sync::{mpsc, Arc, Mutex},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Checking,
+    Allowed,
+    Blocked,
+    Error(String),
+    Stopped,
+}
+
+pub struct Guard {
+    status: Arc<Mutex<Status>>,
+    stop: Option<mpsc::Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+    probe_worker: Option<JoinHandle<()>>,
+    observation: Arc<Mutex<Observation>>,
+    network: Arc<platform::NetworkEvents>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Guard {
+    pub fn start(profile: Profile, network: Arc<platform::NetworkEvents>) -> Self {
+        let status = Arc::new(Mutex::new(Status::Checking));
+        let shared_status = status.clone();
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let target = ProbeTarget {
+            adapter: profile.adapter.clone(),
+            expected: profile.ip.trim().parse().expect("validated IP"),
+        };
+        let (observation, probe_worker) =
+            ip_monitor::watch_probe(network.clone(), Some(target), cancelled.clone());
+        let probe = observation.clone();
+        let events = network.clone();
+        let (stop, receiver) = mpsc::channel();
+        let worker = thread::spawn(move || run(profile, probe, events, shared_status, receiver));
+        Self {
+            status,
+            stop: Some(stop),
+            worker: Some(worker),
+            probe_worker: Some(probe_worker),
+            observation,
+            network,
+            cancelled,
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        self.status.lock().unwrap().clone()
+    }
+    pub fn observation(&self) -> (Option<IpAddr>, Option<u64>) {
+        let sample = self.observation.lock().unwrap();
+        (
+            sample.current_ip(self.network.signal.versions().0),
+            sample.seconds_since_check(),
+        )
+    }
+    pub fn stop(&self) {
+        if let Some(stop) = &self.stop {
+            let _ = stop.send(());
+            self.network.signal.wake();
+        }
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.stop.take();
+        self.network.signal.wake();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(worker) = self.probe_worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn run(
+    profile: Profile,
+    observation: Arc<Mutex<Observation>>,
+    network: Arc<platform::NetworkEvents>,
+    status: Arc<Mutex<Status>>,
+    stop: mpsc::Receiver<()>,
+) {
+    let expected = profile.ip.trim().parse::<IpAddr>().expect("validated IP");
+    let mut system = platform::ProcessTerminator::new();
+    let mut policy: Option<platform::Policy> = None;
+    let mut filter_error = None;
+    let mut next_retry = Instant::now();
+    let mut armed = Instant::now();
+    let mut allowed_epoch = None;
+    let mut legacy_block = false;
+    let mut legacy_clean = false;
+    let mut stopping = false;
+    let mut last_terminate = Instant::now() - Duration::from_secs(1);
+    let mut process_epoch = network.signal.process_epoch();
+    loop {
+        let (epoch, wake) = network.signal.versions();
+        match stop.try_recv() {
+            Ok(()) => {
+                stopping = true;
+                next_retry = Instant::now();
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                if let Some(engine) = policy.as_mut() {
+                    let _ = engine.block();
+                }
+                if policy.is_none() {
+                    let _ = platform::set_fallback_block(&profile.apps, true);
+                }
+                system.terminate(&profile.apps);
+                return;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if stopping {
+            if Instant::now() >= next_retry {
+                let clear = (|| {
+                    if let Some(engine) = policy.as_mut() {
+                        engine.block()?;
+                    }
+                    allowed_epoch = None;
+                    match policy.as_mut() {
+                        Some(engine) => engine.disarm(),
+                        None => platform::remove_blocks(&profile.apps),
+                    }?;
+                    if !legacy_clean {
+                        platform::set_fallback_block(&profile.apps, false)?;
+                    }
+                    Ok(())
+                })();
+                match clear {
+                    Ok(()) => {
+                        *status.lock().unwrap() = Status::Stopped;
+                        return;
+                    }
+                    Err(error) => {
+                        *status.lock().unwrap() = Status::Error(error);
+                        next_retry = Instant::now() + Duration::from_secs(2);
+                    }
+                }
+            }
+            network.signal.wait(wake, Duration::from_millis(100));
+            continue;
+        }
+        // Install persistent default-deny filters before any permits can exist.
+        if policy.is_none() && Instant::now() >= next_retry {
+            match platform::Policy::arm(&profile.apps) {
+                Ok(new_policy) => {
+                    policy = Some(new_policy);
+                    armed = Instant::now();
+                    filter_error = None;
+                }
+                Err(error) => {
+                    filter_error = Some(error);
+                    if !legacy_block {
+                        legacy_block = platform::set_fallback_block(&profile.apps, true).is_ok();
+                    }
+                    next_retry = Instant::now() + Duration::from_secs(2);
+                }
+            }
+        }
+        // Older versions left named Windows Firewall rules. Remove them only after the WFP block exists.
+        if policy.is_some()
+            && !legacy_clean
+            && allowed_epoch.is_none()
+            && Instant::now() >= next_retry
+        {
+            match platform::set_fallback_block(&profile.apps, false) {
+                Ok(()) => {
+                    legacy_clean = true;
+                    legacy_block = false;
+                    filter_error = None;
+                }
+                Err(error) => {
+                    filter_error = Some(error);
+                    next_retry = Instant::now() + Duration::from_secs(2);
+                }
+            }
+        }
+        let verified = if network.error.is_none() && legacy_clean && !profile.adapter.is_empty() {
+            observation
+                .lock()
+                .unwrap()
+                .verified_interface(expected, epoch, armed)
+        } else {
+            None
+        };
+        let mut blocked = true;
+        if let Some(engine) = policy.as_mut() {
+            if allowed_epoch.is_some()
+                && (allowed_epoch != verified.map(|interface_id| (epoch, interface_id))
+                    || network.signal.versions().0 != epoch)
+            {
+                match engine.block() {
+                    Ok(()) => {
+                        allowed_epoch = None;
+                    }
+                    Err(error) => {
+                        filter_error = Some(error);
+                        if !legacy_block {
+                            legacy_block =
+                                platform::set_fallback_block(&profile.apps, true).is_ok();
+                        }
+                        legacy_clean = false;
+                    }
+                }
+            }
+            if let Some(interface_id) = verified {
+                if legacy_clean && network.signal.versions().0 == epoch {
+                    if allowed_epoch != Some((epoch, interface_id)) && Instant::now() >= next_retry
+                    {
+                        match engine.allow(interface_id, expected.is_ipv4()) {
+                            Ok(()) => {
+                                allowed_epoch = Some((epoch, interface_id));
+                                filter_error = None;
+                            }
+                            Err(error) => {
+                                filter_error = Some(error);
+                                allowed_epoch = None;
+                                next_retry = Instant::now() + Duration::from_secs(2);
+                            }
+                        }
+                    }
+                    blocked = allowed_epoch != Some((epoch, interface_id))
+                        || network.signal.versions().0 != epoch;
+                }
+            }
+            if blocked && allowed_epoch.is_some() {
+                match engine.block() {
+                    Ok(()) => {
+                        allowed_epoch = None;
+                    }
+                    Err(error) => {
+                        filter_error = Some(error);
+                        if !legacy_block {
+                            legacy_block =
+                                platform::set_fallback_block(&profile.apps, true).is_ok();
+                        }
+                        legacy_clean = false;
+                    }
+                }
+            }
+        }
+        let current_process_epoch = network.signal.process_epoch();
+        if blocked
+            && (current_process_epoch != process_epoch
+                || last_terminate.elapsed() >= Duration::from_millis(75))
+        {
+            system.terminate(&profile.apps);
+            last_terminate = Instant::now();
+        }
+        process_epoch = current_process_epoch;
+        let next_status = if let Some(error) = &network.error {
+            Status::Error(error.clone())
+        } else if let Some(error) = &filter_error {
+            Status::Error(error.clone())
+        } else if profile.adapter.is_empty() {
+            Status::Error(
+                "Select a trusted VPN adapter in this profile. Protection remains blocked.".into(),
+            )
+        } else if !blocked {
+            Status::Allowed
+        } else if policy.is_some() {
+            Status::Blocked
+        } else {
+            Status::Checking
+        };
+        *status.lock().unwrap() = next_status;
+        network.signal.wait(
+            wake,
+            if blocked {
+                Duration::from_millis(75)
+            } else {
+                Duration::from_millis(250)
+            },
+        );
+    }
+}

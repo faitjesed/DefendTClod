@@ -139,10 +139,15 @@ impl ProcessTerminator {
                 .is_some_and(|p| p.start_time() == *started)
         });
         for (pid, process) in processes {
-            if process
-                .exe()
-                .is_some_and(|exe| apps.iter().any(|app| same_path(app, exe)))
-            {
+            if process.exe().is_some_and(|exe| {
+                apps.iter().any(|app| {
+                    same_path(app, exe)
+                        || super::is_version_replacement(app, exe)
+                        || super::package_family_name(app)
+                            .zip(super::package_family_name(exe))
+                            .is_some_and(|(first, second)| first.eq_ignore_ascii_case(&second))
+                })
+            }) {
                 self.descendants.insert(*pid, process.start_time());
             }
         }

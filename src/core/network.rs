@@ -29,6 +29,7 @@ struct SignalState {
     epoch: u64,
     wake: u64,
     process_epoch: u64,
+    suspended: bool,
 }
 
 pub struct Signal {
@@ -54,6 +55,17 @@ impl Signal {
     pub fn versions(&self) -> (u64, u64) {
         let state = self.state.lock().unwrap();
         (state.epoch, state.wake)
+    }
+    pub fn is_suspended(&self) -> bool {
+        self.state.lock().unwrap().suspended
+    }
+
+    pub fn power_transition(&self, suspended: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.suspended = suspended;
+        state.epoch = state.epoch.wrapping_add(1);
+        state.wake = state.wake.wrapping_add(1);
+        self.changed.notify_all();
     }
     pub fn network_changed(&self) {
         let mut state = self.state.lock().unwrap();
@@ -92,6 +104,17 @@ impl Signal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sleep_and_resume_invalidate_network_observations() {
+        let signal = Signal::new();
+        let epoch = signal.versions().0;
+        signal.power_transition(true);
+        assert!(signal.is_suspended());
+        assert_eq!(signal.versions().0, epoch + 1);
+        signal.power_transition(false);
+        assert!(!signal.is_suspended());
+        assert_eq!(signal.versions().0, epoch + 2);
+    }
     #[test]
     fn network_and_process_events_have_independent_versions() {
         let signal = Signal::new();

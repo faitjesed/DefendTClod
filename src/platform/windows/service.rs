@@ -16,9 +16,16 @@ use windows_sys::Win32::{
     System::{Registry::*, Services::*},
 };
 
-const NAME: &str = "DefendTClod";
+const NAME: &str = super::PRODUCT_NAMESPACE;
+#[cfg(not(feature = "integration-test"))]
 const KEY: &str = r"SYSTEM\CurrentControlSet\Services\DefendTClod\Parameters";
+#[cfg(feature = "integration-test")]
+const KEY: &str = r"SYSTEM\CurrentControlSet\Services\DefendTClod-Test\Parameters";
 static STOP: AtomicBool = AtomicBool::new(false);
+static POWER_SUSPENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static POWER_RESUMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static POWER_SIGNAL: std::sync::OnceLock<std::sync::Arc<crate::core::network::Signal>> =
+    std::sync::OnceLock::new();
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
@@ -100,7 +107,7 @@ fn write<T: Serialize>(name: &str, value: &T) -> Result<(), String> {
             0,
             ptr::null(),
             REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
+            KEY_SET_VALUE | KEY_QUERY_VALUE,
             &attributes,
             &mut key,
             ptr::null_mut(),
@@ -120,6 +127,13 @@ fn write<T: Serialize>(name: &str, value: &T) -> Result<(), String> {
             data.as_ptr(),
             data.len() as u32,
         );
+        // Ensure that the active profile survives a power loss before any
+        // persistent WFP rules can be installed. Flush the clear as well.
+        let code = if code == 0 && name == "Active" {
+            RegFlushKey(key)
+        } else {
+            code
+        };
         RegCloseKey(key);
         code
     };
@@ -132,7 +146,12 @@ fn write<T: Serialize>(name: &str, value: &T) -> Result<(), String> {
 
 #[derive(Clone, Serialize, Deserialize)]
 enum Action {
-    Start { profile: Profile, owner_pid: u32 },
+    Start {
+        profile: Profile,
+        owner_pid: u32,
+        #[serde(default)]
+        owner_created: u64,
+    },
     Disable,
     Exit,
 }
@@ -148,6 +167,12 @@ struct Report {
     status: Status,
     observation: (Option<IpAddr>, Option<u64>),
     recovered: bool,
+    #[serde(default)]
+    power_transitions: (u64, u64),
+    #[serde(default)]
+    last_wfp_revocation_us: Option<u64>,
+    #[serde(default)]
+    network_generation: u64,
 }
 
 pub struct ServiceGuard {
@@ -165,6 +190,7 @@ impl ServiceGuard {
                 action: Action::Start {
                     profile,
                     owner_pid: std::process::id(),
+                    owner_created: Owner::open(std::process::id())?.creation()?,
                 },
             },
         )?;
@@ -189,6 +215,10 @@ impl ServiceGuard {
                 );
             }
         }
+    }
+    pub fn diagnostic_report() -> Option<String> {
+        let report = read::<Report>("Report").ok().flatten()?;
+        serde_json::to_string_pretty(&report).ok()
     }
     pub fn active_profile() -> Option<Profile> {
         read::<Option<Profile>>("Active").ok().flatten().flatten()
@@ -309,6 +339,10 @@ pub fn journal_processes(processes: &[platform::TrackedProcess]) -> Result<(), S
     write("Processes", &processes)
 }
 
+pub fn journal_active_profile(profile: &Profile) -> Result<(), String> {
+    write("Active", &Some(profile))
+}
+
 fn recover_locked() -> Result<(), String> {
     if let Some(profile) = read::<Option<Profile>>("Active")?.flatten() {
         let mut terminator = platform::ProcessTerminator::new();
@@ -336,6 +370,9 @@ fn recover_locked() -> Result<(), String> {
             status: Status::Stopped,
             observation: (None, None),
             recovered: true,
+            power_transitions: power_transitions(),
+            last_wfp_revocation_us: None,
+            network_generation: 0,
         },
     )
 }
@@ -349,6 +386,7 @@ fn run(handle: SERVICE_STATUS_HANDLE) -> Result<(), String> {
         id = read::<Report>("Report")?.map(|r| r.id).unwrap_or_default();
     }
     let network = platform::NetworkEvents::start();
+    let _ = POWER_SIGNAL.set(network.signal.clone());
     let events = platform::ProcessEvents::start(network.signal.clone());
     let mut guard: Option<Guard> = None;
     let mut owner = None;
@@ -369,11 +407,34 @@ fn run(handle: SERVICE_STATUS_HANDLE) -> Result<(), String> {
         if let Some(request) = read::<Request>("Request")?.filter(|r| r.id > id) {
             id = request.id;
             match request.action {
-                Action::Start { profile, owner_pid }
-                    if guard.is_none() && !STOP.load(Ordering::Acquire) =>
-                {
+                Action::Start {
+                    profile,
+                    owner_pid,
+                    owner_created,
+                } if guard.is_none() && !STOP.load(Ordering::Acquire) => {
                     validate(&profile)?;
-                    owner = Some(Owner::open(owner_pid)?);
+                    let candidate = Owner::open(owner_pid).ok().filter(|candidate| {
+                        owner_created != 0
+                            && candidate.creation().ok() == Some(owner_created)
+                            && !candidate.exited()
+                    });
+                    if candidate.is_none() {
+                        write(
+                            "Report",
+                            &Report {
+                                id,
+                                updated: now(),
+                                status: Status::Stopped,
+                                observation: (None, None),
+                                recovered: true,
+                                power_transitions: power_transitions(),
+                                last_wfp_revocation_us: None,
+                                network_generation: 0,
+                            },
+                        )?;
+                        continue;
+                    }
+                    owner = candidate;
                     write("Processes", &Vec::<platform::TrackedProcess>::new())?;
                     write("Active", &Some(&profile))?;
                     guard = Some(Guard::start(profile, network.clone()));
@@ -430,6 +491,9 @@ fn run(handle: SERVICE_STATUS_HANDLE) -> Result<(), String> {
                 status: status.clone(),
                 observation,
                 recovered: recovering && status == Status::Stopped,
+                power_transitions: power_transitions(),
+                last_wfp_revocation_us: guard.as_ref().and_then(Guard::revocation_us),
+                network_generation: network.signal.versions().0,
             },
         )?;
         if finished {
@@ -439,17 +503,46 @@ fn run(handle: SERVICE_STATUS_HANDLE) -> Result<(), String> {
     }
 }
 
-unsafe extern "system" fn control(code: u32) {
+fn power_transitions() -> (u64, u64) {
+    (
+        POWER_SUSPENDS.load(Ordering::Acquire),
+        POWER_RESUMES.load(Ordering::Acquire),
+    )
+}
+unsafe extern "system" fn control(
+    code: u32,
+    event: u32,
+    _: *mut std::ffi::c_void,
+    _: *mut std::ffi::c_void,
+) -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+    };
     if code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_SHUTDOWN {
         STOP.store(true, Ordering::Release);
+    } else if code == SERVICE_CONTROL_POWEREVENT {
+        if let Some(signal) = POWER_SIGNAL.get() {
+            match event {
+                PBT_APMSUSPEND => {
+                    signal.power_transition(true);
+                    POWER_SUSPENDS.fetch_add(1, Ordering::Release);
+                }
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                    signal.power_transition(false);
+                    POWER_RESUMES.fetch_add(1, Ordering::Release);
+                }
+                _ => {}
+            }
+        }
     }
+    0
 }
 unsafe fn report_status(handle: SERVICE_STATUS_HANDLE, state: u32, code: u32) {
     let status = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
         dwControlsAccepted: if state == SERVICE_RUNNING {
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT
         } else {
             0
         },
@@ -465,7 +558,7 @@ unsafe fn report_status(handle: SERVICE_STATUS_HANDLE, state: u32, code: u32) {
     SetServiceStatus(handle, &status);
 }
 unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
-    let handle = RegisterServiceCtrlHandlerW(wide(NAME).as_ptr(), Some(control));
+    let handle = RegisterServiceCtrlHandlerExW(wide(NAME).as_ptr(), Some(control), ptr::null());
     if handle.is_null() {
         return;
     }
@@ -498,12 +591,31 @@ pub fn dispatch() -> Result<(), String> {
 struct Owner(windows_sys::Win32::Foundation::HANDLE);
 impl Owner {
     fn open(pid: u32) -> Result<Self, String> {
-        let handle =
-            unsafe { windows_sys::Win32::System::Threading::OpenProcess(0x00100000, 0, pid) };
+        let handle = unsafe {
+            windows_sys::Win32::System::Threading::OpenProcess(
+                0x00100000
+                    | windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
         if handle.is_null() {
             return Err("The protection controller has exited".into());
         }
         Ok(Self(handle))
+    }
+    fn creation(&self) -> Result<u64, String> {
+        use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
+        unsafe {
+            let mut creation: FILETIME = std::mem::zeroed();
+            let mut exit: FILETIME = std::mem::zeroed();
+            let mut kernel: FILETIME = std::mem::zeroed();
+            let mut user: FILETIME = std::mem::zeroed();
+            if GetProcessTimes(self.0, &mut creation, &mut exit, &mut kernel, &mut user) == 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+        }
     }
     fn exited(&self) -> bool {
         unsafe {
@@ -546,7 +658,7 @@ impl Exclusive {
             let handle = CreateMutexW(
                 &attributes,
                 0,
-                wide(r"Global\DefendTClod-ServiceRecovery").as_ptr(),
+                wide(&format!(r"Global\{}-ServiceRecovery", NAME)).as_ptr(),
             );
             LocalFree(descriptor);
             if handle.is_null() {
@@ -595,14 +707,164 @@ fn install_path() -> Result<std::path::PathBuf, String> {
             std::slice::from_raw_parts(path, length),
         ));
         CoTaskMemFree(path.cast());
-        Ok(path_buf.join("DefendTClod").join("DefendTClod.Service.exe"))
+        Ok(path_buf.join(NAME).join("DefendTClod.Service.exe"))
     }
 }
 
 fn ensure_installed() -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(source) = std::env::var_os("DEFENDTCLOD_TEST_SERVICE_EXE") {
+        return ensure_installed_from(std::path::Path::new(&source));
+    }
     ensure_installed_from(&std::env::current_exe().map_err(|e| e.to_string())?)
 }
 
+fn upgrade_idle_service(service: SC_HANDLE, source: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    let target = install_path()?;
+    let directory = target.parent().unwrap();
+    for path in [directory, target.as_path()] {
+        let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err("Invalid service installation path".into());
+        }
+    }
+    if std::fs::read(source).map_err(|error| error.to_string())?
+        == std::fs::read(&target).map_err(|error| error.to_string())?
+    {
+        return Ok(());
+    }
+    // The existing registration must point to the protected installation path.
+    unsafe {
+        let mut size = 0;
+        QueryServiceConfigW(service, ptr::null_mut(), 0, &mut size);
+        if size == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let mut buffer = vec![
+            0usize;
+            (size as usize + std::mem::size_of::<usize>() - 1)
+                / std::mem::size_of::<usize>()
+        ];
+        let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        if QueryServiceConfigW(service, config, size, &mut size) == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let path = (*config).lpBinaryPathName;
+        let mut length = 0;
+        while *path.add(length) != 0 {
+            length += 1;
+        }
+        let registered = String::from_utf16_lossy(std::slice::from_raw_parts(path, length));
+        if !registered.eq_ignore_ascii_case(&format!("\"{}\" --service", target.display())) {
+            return Err("Unexpected protection service registration".into());
+        }
+        if read::<Option<Profile>>("Active")?.flatten().is_some() {
+            return Err("Finish active protection or recovery before updating the service".into());
+        }
+        let mut process_status: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+        let mut needed = 0;
+        if QueryServiceStatusEx(
+            service,
+            SC_STATUS_PROCESS_INFO,
+            (&mut process_status as *mut SERVICE_STATUS_PROCESS).cast(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut needed,
+        ) == 0
+        {
+            return Err(format!(
+                "Query service process: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let process = if process_status.dwProcessId != 0 {
+            Owner::open(process_status.dwProcessId).ok()
+        } else {
+            None
+        };
+        let mut status: SERVICE_STATUS = std::mem::zeroed();
+        if QueryServiceStatus(service, &mut status) == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        if status.dwCurrentState != SERVICE_STOPPED && status.dwCurrentState != SERVICE_STOP_PENDING
+        {
+            if ControlService(service, SERVICE_CONTROL_STOP, &mut status) == 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if QueryServiceStatus(service, &mut status) == 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            if status.dwCurrentState == SERVICE_STOPPED {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("Protection service did not stop for update".into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(process) = process {
+            let wait = windows_sys::Win32::System::Threading::WaitForSingleObject(process.0, 10000);
+            if wait != windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
+                return Err("Service process has not exited for update".into());
+            }
+        }
+    }
+    let _exclusive = Exclusive::acquire()?;
+    if read::<Option<Profile>>("Active")?.flatten().is_some() {
+        return Err("Recovery must finish before the service can be updated".into());
+    }
+    // Recovery must start only after the filtering engine is available.
+    if unsafe {
+        ChangeServiceConfigW(
+            service,
+            SERVICE_NO_CHANGE,
+            SERVICE_NO_CHANGE,
+            SERVICE_NO_CHANGE,
+            ptr::null(),
+            ptr::null(),
+            ptr::null_mut(),
+            wide("BFE\0").as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let temporary = target.with_extension("update");
+    let mut input = std::fs::File::open(source).map_err(|error| error.to_string())?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| error.to_string())?;
+    let result = (|| -> std::io::Result<()> {
+        std::io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+        drop(output);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::rename(&temporary, &target) {
+                Ok(()) => break Ok(()),
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(5 | 32 | 33))
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(100))
+                }
+                Err(error) => break Err(error),
+            }
+        }
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result.map_err(|error| error.to_string())
+}
 fn ensure_installed_from(source: &std::path::Path) -> Result<(), String> {
     unsafe {
         let manager = OpenSCManagerW(
@@ -613,11 +875,16 @@ fn ensure_installed_from(source: &std::path::Path) -> Result<(), String> {
         if manager.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let existing = OpenServiceW(manager, wide(NAME).as_ptr(), SERVICE_QUERY_STATUS);
+        let existing = OpenServiceW(
+            manager,
+            wide(NAME).as_ptr(),
+            SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_STOP | SERVICE_CHANGE_CONFIG,
+        );
         if !existing.is_null() {
+            let result = upgrade_idle_service(existing, source);
             CloseServiceHandle(existing);
             CloseServiceHandle(manager);
-            return Ok(());
+            return result;
         }
         let result = (|| {
             let target = install_path()?;
@@ -644,7 +911,7 @@ fn ensure_installed_from(source: &std::path::Path) -> Result<(), String> {
                 binary.as_ptr(),
                 ptr::null(),
                 ptr::null_mut(),
-                ptr::null(),
+                wide("BFE\0").as_ptr(),
                 ptr::null(),
                 ptr::null(),
             );
@@ -752,6 +1019,179 @@ pub fn reset() -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "integration-test")]
+    #[derive(Serialize, Deserialize)]
+    struct BootFixture {
+        boot_time: u64,
+        fixture: std::path::PathBuf,
+    }
+
+    #[cfg(feature = "integration-test")]
+    fn boot_time() -> u64 {
+        now().saturating_sub(unsafe {
+            windows_sys::Win32::System::SystemInformation::GetTickCount64()
+        })
+    }
+
+    #[cfg(feature = "integration-test")]
+    struct BootCleanup {
+        target: std::path::PathBuf,
+        fixture: std::path::PathBuf,
+        keep_for_reboot: bool,
+    }
+
+    #[cfg(feature = "integration-test")]
+    impl Drop for BootCleanup {
+        fn drop(&mut self) {
+            if self.keep_for_reboot {
+                return;
+            }
+            // Never touch the installed production service. This type only
+            // exists in the separately namespaced integration-test build.
+            let _ = reset();
+            unsafe {
+                let manager = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+                if !manager.is_null() {
+                    let service = OpenServiceW(manager, wide(NAME).as_ptr(), 0x10000);
+                    if !service.is_null() {
+                        DeleteService(service);
+                        CloseServiceHandle(service);
+                    }
+                    CloseServiceHandle(manager);
+                }
+            }
+            let _ = std::fs::remove_file(&self.fixture);
+            let _ = std::fs::remove_file(&self.target);
+            let _ = std::fs::remove_dir(self.target.parent().unwrap());
+        }
+    }
+
+    #[cfg(feature = "integration-test")]
+    #[test]
+    #[ignore = "manual reboot: prepares disposable journal and WFP filters"]
+    fn elevated_reboot_prepare() {
+        let source =
+            std::path::PathBuf::from(std::env::var_os("DEFENDTCLOD_TEST_SERVICE_EXE").unwrap());
+        let target = install_path().unwrap();
+        assert!(
+            !target.parent().unwrap().exists(),
+            "Test installation directory already exists"
+        );
+        ensure_installed_from(&source).unwrap();
+        let fixture = target.parent().unwrap().join("reboot-fixture.exe");
+        let mut cleanup = BootCleanup {
+            target,
+            fixture: fixture.clone(),
+            keep_for_reboot: false,
+        };
+        let system =
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        std::fs::copy(system.join("curl.exe"), &fixture).unwrap();
+        let profile = Profile {
+            name: "Reboot fixture".into(),
+            ip: "203.0.113.42".into(),
+            apps: vec![fixture.clone()],
+            adapter: "nonexistent-reboot-adapter".into(),
+        };
+        write(
+            "BootTest",
+            &BootFixture {
+                boot_time: boot_time(),
+                fixture,
+            },
+        )
+        .unwrap();
+        write("Processes", &Vec::<platform::TrackedProcess>::new()).unwrap();
+        write("Active", &Some(&profile)).unwrap();
+        drop(platform::Policy::arm(&profile.apps).unwrap());
+        assert!(super::super::wfp::has_persistent_blocks(&profile.apps).unwrap());
+        assert!(read::<Option<Profile>>("Active")
+            .unwrap()
+            .flatten()
+            .is_some());
+        cleanup.keep_for_reboot = true;
+        println!("READY_REBOOT: isolated service is registered for automatic start, durable journal and fixture filters verified. Reboot Windows manually.");
+    }
+
+    #[cfg(feature = "integration-test")]
+    #[test]
+    #[ignore = "manual reboot: verifies automatic startup recovery and cleans fixture"]
+    fn elevated_reboot_verify() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            os::windows::process::CommandExt,
+            process::Command,
+        };
+        let saved = read::<BootFixture>("BootTest")
+            .unwrap()
+            .expect("Run elevated_reboot_prepare before rebooting");
+        let target = install_path().unwrap();
+        assert_eq!(
+            saved.fixture,
+            target.parent().unwrap().join("reboot-fixture.exe")
+        );
+        let _cleanup = BootCleanup {
+            target,
+            fixture: saved.fixture.clone(),
+            keep_for_reboot: false,
+        };
+        assert!(
+            boot_time().abs_diff(saved.boot_time) > 5000,
+            "Windows boot time did not change"
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while read::<Option<Profile>>("Active")
+            .unwrap()
+            .flatten()
+            .is_some()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "Automatic boot recovery did not clear the journal"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !super::super::wfp::has_persistent_blocks(&[saved.fixture.clone()]).unwrap(),
+            "Fixture's persistent WFP rules remained after reboot"
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        let mut request = [0u8; 1024];
+                        assert!(stream.read(&mut request).unwrap() > 0);
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK").unwrap();
+                        return;
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("Reboot fixture did not connect: {error}"),
+                }
+            }
+        });
+        let response = Command::new(&saved.fixture)
+            .creation_flags(0x08000000)
+            .args(["--noproxy", "*", "--silent", "--max-time", "3", &url])
+            .output()
+            .unwrap();
+        assert!(response.status.success());
+        assert_eq!(response.stdout, b"OK");
+        server.join().unwrap();
+        println!("Reboot verified: automatic SCM startup cleared the durable journal and WFP filters; fixture network access restored.");
+    }
     #[test]
     #[ignore = "requires administrator rights and no installed DefendTClod service"]
     fn elevated_service_crash_recovery() {
@@ -795,10 +1235,26 @@ mod tests {
             }
         }
         let _cleanup = Cleanup(target);
-        let fixture = std::env::temp_dir().join(format!(
-            "defendtclod-svc-fixture-{}.exe",
+        let fixture_root = std::env::temp_dir().join(format!(
+            "defendtclod-svc-version-fixture-{}",
             std::process::id()
         ));
+        let old_directory = fixture_root.join("app-1.0.0");
+        let new_directory = fixture_root.join("app-1.1.0");
+        std::fs::create_dir_all(&old_directory).unwrap();
+        std::fs::create_dir_all(&new_directory).unwrap();
+        struct FixtureDirectories(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf);
+        impl Drop for FixtureDirectories {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.0);
+                let _ = std::fs::remove_dir(&self.1);
+                let _ = std::fs::remove_dir(&self.2);
+            }
+        }
+        let _directories =
+            FixtureDirectories(old_directory.clone(), new_directory.clone(), fixture_root);
+        let fixture = old_directory.join("fixture.exe");
+        let replacement = new_directory.join("fixture.exe");
         std::fs::copy(
             std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
                 .join("System32")
@@ -813,6 +1269,7 @@ mod tests {
             }
         }
         let _fixture = FileCleanup(fixture.clone());
+        let _replacement_cleanup = FileCleanup(replacement.clone());
         let profile = Profile {
             name: "Service fixture".into(),
             ip: "203.0.113.42".into(),
@@ -839,6 +1296,7 @@ mod tests {
                 action: Action::Start {
                     profile: profile.clone(),
                     owner_pid: controller.id(),
+                    owner_created: Owner::open(controller.id()).unwrap().creation().unwrap(),
                 },
             },
         )
@@ -877,6 +1335,47 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(50));
         }
+        // Install a new version while the service is blocked. Wait for the
+        // proactive scan to install its policy before starting that executable.
+        std::fs::copy(&profile.apps[0], &replacement).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let journaled = ServiceGuard::active_profile().is_some_and(|active| {
+                active
+                    .apps
+                    .iter()
+                    .any(|path| platform::same_path(path, &replacement))
+            });
+            let blocked = super::super::wfp::has_persistent_blocks(&[replacement.clone()]).unwrap();
+            if journaled && blocked {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "New version was not discovered and blocked before launch"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let result = std::process::Command::new(&replacement)
+            .creation_flags(0x08000000)
+            .args([
+                "--noproxy",
+                "*",
+                "--silent",
+                "--max-time",
+                "1",
+                &format!("http://{}/", listener.local_addr().unwrap()),
+            ])
+            .status()
+            .unwrap();
+        assert!(!result.success());
+        assert!(
+            listener.accept().is_err(),
+            "Updated executable connected while protection was blocked"
+        );
+        println!("New Squirrel executable discovered, journaled and blocked before fixture launch");
         guard.stop_and_close_apps().unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
         while guard.status() != Status::Stopped {
@@ -887,7 +1386,7 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         ServiceGuard::exit_idle();
-        let guard = ServiceGuard::start(profile).unwrap();
+        let guard = ServiceGuard::start(profile.clone()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         while guard.status() != Status::Blocked {
             assert!(
@@ -936,6 +1435,82 @@ mod tests {
             "SCM recovered after forced service crash in {:?}",
             started.elapsed()
         );
+        // Simulate an interrupted shutdown: durable blocks and journal exist,
+        // and the next SCM start has no surviving controller or WFP session.
+        write("Processes", &Vec::<platform::TrackedProcess>::new()).unwrap();
+        write("Active", &Some(&profile)).unwrap();
+        drop(platform::Policy::arm(&profile.apps).unwrap());
+        assert!(super::super::wfp::has_persistent_blocks(&profile.apps).unwrap());
+        start_service().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while read::<Option<Profile>>("Active")
+            .unwrap()
+            .flatten()
+            .is_some()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "startup recovery left the active journal"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!super::super::wfp::has_persistent_blocks(&profile.apps).unwrap());
+        println!("Startup recovery cleared interrupted protection journal and all fixture filters");
+        // A PID from an old request must not be enough to authorize protection.
+        let id = next_request_id().unwrap();
+        write(
+            "Request",
+            &Request {
+                id,
+                action: Action::Start {
+                    profile: profile.clone(),
+                    owner_pid: std::process::id(),
+                    owner_created: 1,
+                },
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while read::<Report>("Report")
+            .unwrap()
+            .is_none_or(|report| report.id < id)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "stale controller request was not processed"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(read::<Option<Profile>>("Active")
+            .unwrap()
+            .flatten()
+            .is_none());
+        println!("Stale controller PID/creation identity rejected");
+        // An update uses a different, valid PE image in the protected directory.
+        let update_fixture = source.with_file_name(format!(
+            "defendtclod-update-fixture-{}.exe",
+            std::process::id()
+        ));
+        std::fs::copy(&source, &update_fixture).unwrap();
+        let _update_cleanup = FileCleanup(update_fixture.clone());
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&update_fixture)
+            .unwrap()
+            .write_all(b"test update")
+            .unwrap();
+        ensure_installed_from(&update_fixture).unwrap();
+        assert_eq!(
+            std::fs::read(&_cleanup.0).unwrap(),
+            std::fs::read(&update_fixture).unwrap()
+        );
+        ensure_installed_from(&source).unwrap();
+        assert_eq!(
+            std::fs::read(&_cleanup.0).unwrap(),
+            std::fs::read(&source).unwrap()
+        );
+        println!("Idle protection service update and restore succeeded");
     }
     #[test]
     #[ignore = "manual Surfshark disconnect/reconnect; requires administrator rights"]
@@ -1093,56 +1668,120 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(50));
         }
-        let mut child = Command::new(&parent)
-            .creation_flags(0x08000000)
-            .args(["/d", "/c", "ping -n 120 127.0.0.1 > NUL"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        thread::sleep(Duration::from_millis(400));
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "Fixture exited before disconnect"
-        );
-        let baseline = network.signal.versions().0;
-        println!("READY: disconnect Surfshark now. Do not reconnect until RECONNECT appears.");
-        std::io::stdout().flush().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(90);
-        let mut event = None;
-        let mut blocked = None;
-        let mut closed = None;
-        while Instant::now() < deadline {
-            if network.signal.versions().0 != baseline && event.is_none() {
-                event = Some(Instant::now());
+        let cycles = std::env::var("DEFENDTCLOD_TEST_CYCLES")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(1)
+            .clamp(1, 5);
+        for cycle in 1..=cycles {
+            let mut child = Command::new(&parent)
+                .creation_flags(0x08000000)
+                .args(["/d", "/c", "ping -n 180 127.0.0.1 > NUL"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            thread::sleep(Duration::from_millis(400));
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "Fixture exited before disconnect"
+            );
+            let baseline = network.signal.versions().0;
+            println!("READY {cycle}/{cycles}: disconnect Surfshark now, then reconnect after 12–15 seconds.");
+            std::io::stdout().flush().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(90);
+            let mut event = None;
+            let mut blocked = None;
+            let mut closed = None;
+            while Instant::now() < deadline {
+                if network.signal.versions().0 != baseline && event.is_none() {
+                    event = Some(Instant::now());
+                }
+                if guard.status() == Status::Blocked && blocked.is_none() {
+                    blocked = Some(Instant::now());
+                }
+                if child.try_wait().unwrap().is_some() && closed.is_none() {
+                    closed = Some(Instant::now());
+                }
+                if event.is_some() && blocked.is_some() && closed.is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
             }
-            if guard.status() == Status::Blocked && blocked.is_none() {
-                blocked = Some(Instant::now());
+            let event = event.expect("No network change detected within 90 seconds");
+            let blocked = blocked.expect("Service did not report blocked");
+            let closed = closed.expect("Fixture did not exit");
+            println!(
+                "Network event -> blocked report: {:?}; fixture exit: {:?}",
+                blocked.saturating_duration_since(event),
+                closed.saturating_duration_since(event)
+            );
+            thread::sleep(Duration::from_secs(8));
+            println!("RECONNECT: reconnect Surfshark now. Successful trusted responses: {}; nontrusted responses: {}; failed or blocked attempts: {}", good.load(Ordering::Relaxed), leaked.load(Ordering::Relaxed), failed.load(Ordering::Relaxed));
+            std::io::stdout().flush().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(45);
+            while Instant::now() < deadline && guard.status() != Status::Allowed {
+                thread::sleep(Duration::from_millis(100));
             }
-            if child.try_wait().unwrap().is_some() && closed.is_none() {
-                closed = Some(Instant::now());
-            }
-            if event.is_some() && blocked.is_some() && closed.is_some() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
+            println!("After reconnect {cycle}/{cycles}: {:?}", guard.status());
+            assert_eq!(
+                guard.status(),
+                Status::Allowed,
+                "Reconnect did not restore the verified IP; further cycles cannot be tested"
+            );
+            assert_eq!(
+                leaked.load(Ordering::Relaxed),
+                0,
+                "An unapproved public IP was returned to protected fixture"
+            );
         }
-        let event = event.expect("No network change detected within 90 seconds");
-        let blocked = blocked.expect("Service did not report blocked");
-        let closed = closed.expect("Fixture did not exit");
-        println!(
-            "Network event -> blocked report: {:?}; fixture exit: {:?}",
-            blocked.saturating_duration_since(event),
-            closed.saturating_duration_since(event)
-        );
-        thread::sleep(Duration::from_secs(8));
-        println!("RECONNECT: reconnect Surfshark now. Successful trusted responses: {}; nontrusted responses: {}; failed or blocked attempts: {}", good.load(Ordering::Relaxed), leaked.load(Ordering::Relaxed), failed.load(Ordering::Relaxed));
-        std::io::stdout().flush().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(45);
-        while Instant::now() < deadline && guard.status() != Status::Allowed {
-            thread::sleep(Duration::from_millis(100));
+        if std::env::var_os("DEFENDTCLOD_TEST_SLEEP").is_some() {
+            let baseline = guard.report().unwrap().power_transitions;
+            let mut child = Command::new(&parent)
+                .creation_flags(0x08000000)
+                .args(["/d", "/c", "ping -n 180 127.0.0.1 > NUL"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            thread::sleep(Duration::from_millis(400));
+            assert!(child.try_wait().unwrap().is_none());
+            println!(
+                "READY_SLEEP: put Windows to sleep now, wait about ten seconds, then wake it."
+            );
+            std::io::stdout().flush().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut observed = baseline;
+            while Instant::now() < deadline {
+                observed = guard
+                    .report()
+                    .map(|report| report.power_transitions)
+                    .unwrap_or_default();
+                if observed.0 > baseline.0
+                    && observed.1 > baseline.1
+                    && child.try_wait().unwrap().is_some()
+                    && guard.status() == Status::Allowed
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            assert!(
+                observed.0 > baseline.0 && observed.1 > baseline.1,
+                "Windows suspend/resume notification did not reach service"
+            );
+            assert!(
+                child.try_wait().unwrap().is_some(),
+                "Protected fixture survived sleep transition"
+            );
+            assert_eq!(
+                guard.status(),
+                Status::Allowed,
+                "VPN did not reverify after wake"
+            );
+            println!("Sleep test passed: service saw both power events, fixture exited, approved VPN returned.");
         }
-        println!("After reconnect: {:?}", guard.status());
+        drop(_worker);
         assert_eq!(
             leaked.load(Ordering::Relaxed),
             0,

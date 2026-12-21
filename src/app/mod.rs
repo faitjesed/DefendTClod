@@ -115,6 +115,7 @@ impl App {
         if migrate_active && app.guard.is_none() {
             app.start();
         } else if app.guard.is_none() {
+            app.refresh_application_paths();
             app.save();
         }
         app
@@ -129,6 +130,35 @@ impl App {
         true
     }
 
+    fn refresh_application_paths(&mut self) {
+        if self.guard.is_some() {
+            return;
+        }
+        let mut changed = 0;
+        for profile in &mut self.config.profiles {
+            for app in &mut profile.apps {
+                if let Some(updated) = platform::updated_executable(app) {
+                    *app = updated;
+                    changed += 1;
+                }
+            }
+
+            let mut unique = Vec::<PathBuf>::new();
+            profile.apps.retain(|path| {
+                if unique.iter().any(|known| platform::same_path(known, path)) {
+                    changed += 1;
+                    false
+                } else {
+                    unique.push(path.clone());
+                    true
+                }
+            });
+        }
+        if changed != 0 {
+            self.message = format!("Updated {changed} application executable path(s).");
+            self.save();
+        }
+    }
     fn start(&mut self) {
         if self.exit_pending {
             return;
@@ -137,6 +167,7 @@ impl App {
             self.message = "Wait for the current adapter IP check to finish.".into();
             return;
         }
+        self.refresh_application_paths();
         let profile = self.config.profiles[self.config.selected].clone();
         if profile.ip.trim().parse::<IpAddr>().is_err() || profile.apps.is_empty() {
             self.message = "Enter a valid public IP and choose at least one EXE file.".into();
@@ -145,6 +176,13 @@ impl App {
         if profile.adapter.is_empty() && !self.config.enabled {
             self.page = ui::Page::Profiles;
             self.message = "Select a trusted VPN adapter before enabling protection.".into();
+            return;
+        }
+        if profile.apps.iter().any(|path| {
+            std::fs::metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        }) {
+            self.page = ui::Page::Profiles;
+            self.message = "A protected executable is missing. Refresh application paths or select its replacement before starting protection.".into();
             return;
         }
         let current_exe = std::env::current_exe().ok();

@@ -12,7 +12,7 @@ use windows_sys::Win32::{
         HiDpi::GetDpiForWindow,
         Shell::{
             DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW, NIF_ICON,
-            NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+            NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
         },
         WindowsAndMessaging::*,
     },
@@ -37,10 +37,69 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrayStatus {
+    Off,
+    Checking,
+    Allowed,
+    Blocked,
+    Error,
+}
+impl TrayStatus {
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Off => "DefendTClod — Protection off",
+            Self::Checking => "DefendTClod — Checking connection",
+            Self::Allowed => "DefendTClod — Protected",
+            Self::Blocked => "DefendTClod — Applications blocked",
+            Self::Error => "DefendTClod — Protection error",
+        }
+    }
+    fn color(self) -> [u8; 3] {
+        match self {
+            Self::Off => [150, 160, 170],
+            Self::Checking => [255, 190, 75],
+            Self::Allowed => [65, 217, 153],
+            Self::Blocked | Self::Error => [250, 96, 110],
+        }
+    }
+}
+
+fn status_icon(status: TrayStatus) -> HICON {
+    const SIZE: usize = 32;
+    let [red, green, blue] = status.color();
+    let mut and_mask = [255u8; SIZE * SIZE / 8];
+    let mut pixels = [0u8; SIZE * SIZE * 4];
+    for y in 0..SIZE {
+        let half_width = if y < 19 { 12 } else { (30 - y as i32).max(0) };
+        for x in 0..SIZE {
+            let distance = (x as i32 - 15).abs();
+            if y < 3 || y > 29 || distance > half_width {
+                continue;
+            }
+            let position = (y * SIZE + x) * 4;
+            pixels[position..position + 4].copy_from_slice(&[blue, green, red, 255]);
+            and_mask[y * (SIZE / 8) + x / 8] &= !(0x80 >> (x % 8));
+        }
+    }
+    unsafe {
+        CreateIcon(
+            GetModuleHandleW(ptr::null()),
+            SIZE as i32,
+            SIZE as i32,
+            1,
+            32,
+            and_mask.as_ptr(),
+            pixels.as_ptr(),
+        )
+    }
+}
 struct State {
     main: HWND,
     window: HWND,
-    icon: HICON,
+    icon: Cell<HICON>,
+    owned_icon: Cell<bool>,
+    status: Cell<TrayStatus>,
     taskbar_created: u32,
     exiting: Cell<bool>,
     exit_requested: Cell<bool>,
@@ -56,8 +115,8 @@ impl State {
         data.uID = 1;
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         data.uCallbackMessage = CALLBACK;
-        data.hIcon = self.icon;
-        for (target, value) in data.szTip.iter_mut().zip(wide("DefendTClod")) {
+        data.hIcon = self.icon.get();
+        for (target, value) in data.szTip.iter_mut().zip(wide(self.status.get().tooltip())) {
             *target = value;
         }
         data
@@ -223,6 +282,36 @@ pub struct Tray {
 }
 
 impl Tray {
+    pub fn set_status(&self, status: Option<&crate::core::protection::Status>) {
+        use crate::core::protection::Status;
+        let status = match status {
+            Some(Status::Allowed) => TrayStatus::Allowed,
+            Some(Status::Blocked) => TrayStatus::Blocked,
+            Some(Status::Error(_)) => TrayStatus::Error,
+            Some(Status::Checking) => TrayStatus::Checking,
+            _ => TrayStatus::Off,
+        };
+        if self.state.status.get() == status {
+            return;
+        }
+        let icon = status_icon(status);
+        if icon.is_null() {
+            return;
+        }
+        let old_icon = self.state.icon.replace(icon);
+        let old_owned = self.state.owned_icon.replace(true);
+        let old_status = self.state.status.replace(status);
+        unsafe {
+            if Shell_NotifyIconW(NIM_MODIFY, &self.state.data()) == 0 {
+                self.state.icon.set(old_icon);
+                self.state.owned_icon.set(old_owned);
+                self.state.status.set(old_status);
+                DestroyIcon(icon);
+            } else if old_owned {
+                DestroyIcon(old_icon);
+            }
+        }
+    }
     pub fn take_exit_request(&self) -> bool {
         self.state.exit_requested.replace(false)
     }
@@ -271,7 +360,8 @@ impl Tray {
                 UnregisterClassW(class_name.as_ptr(), instance);
                 return Err("Could not create tray window".into());
             }
-            let mut icon = LoadIconW(instance, 1usize as *const u16);
+            let mut icon = status_icon(TrayStatus::Off);
+            let owned_icon = !icon.is_null();
             if icon.is_null() {
                 icon = LoadIconW(ptr::null_mut(), IDI_APPLICATION);
             }
@@ -279,7 +369,9 @@ impl Tray {
                 state: Box::new(State {
                     main,
                     window: hidden,
-                    icon,
+                    icon: Cell::new(icon),
+                    owned_icon: Cell::new(owned_icon),
+                    status: Cell::new(TrayStatus::Off),
                     taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
                     exiting: Cell::new(false),
                     exit_requested: Cell::new(false),
@@ -306,6 +398,9 @@ impl Drop for Tray {
             RemoveWindowSubclass(self.state.main, Some(main_proc), SUBCLASS);
             if self.state.registered.get() {
                 Shell_NotifyIconW(NIM_DELETE, &self.state.data());
+            }
+            if self.state.owned_icon.get() {
+                DestroyIcon(self.state.icon.get());
             }
             SetWindowLongPtrW(self.state.window, GWLP_USERDATA, 0);
             DestroyWindow(self.state.window);
@@ -384,4 +479,23 @@ unsafe extern "system" fn main_proc(
         RemoveWindowSubclass(hwnd, Some(main_proc), SUBCLASS);
     }
     DefSubclassProc(hwnd, message, wparam, lparam)
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    #[test]
+    fn creates_each_status_icon() {
+        for status in [
+            TrayStatus::Off,
+            TrayStatus::Checking,
+            TrayStatus::Allowed,
+            TrayStatus::Blocked,
+            TrayStatus::Error,
+        ] {
+            let icon = status_icon(status);
+            assert!(!icon.is_null());
+            assert_ne!(unsafe { DestroyIcon(icon) }, 0);
+        }
+    }
 }

@@ -14,7 +14,10 @@ use windows_sys::{
 };
 
 const PROVIDER: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
+#[cfg(not(feature = "integration-test"))]
 const SESSION: &str = "DefendTClod-ProcessEvents";
+#[cfg(feature = "integration-test")]
+const SESSION: &str = "DefendTClod-Test-ProcessEvents";
 
 #[repr(C)]
 struct Properties {

@@ -372,6 +372,19 @@ fn status_badge(ui: &mut Ui, label: &str, color: Color32) -> egui::Response {
 
 impl App {
     fn update_status(&mut self) {
+        if self.guard.is_some() {
+            if let Some(active) = platform::ServiceGuard::active_profile() {
+                let selected = &mut self.config.profiles[self.config.selected];
+                if selected.name == active.name
+                    && selected.ip == active.ip
+                    && selected.adapter == active.adapter
+                    && selected.apps != active.apps
+                {
+                    selected.apps = active.apps;
+                    self.persist("Protected application paths updated by the service.");
+                }
+            }
+        }
         if let Some(guard) = &self.guard {
             let status = guard.status();
             if self.last_status.as_ref() != Some(&status) {
@@ -1080,7 +1093,59 @@ impl App {
         }
     }
 
+    fn export_diagnostics(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("defendtclod-diagnostics.txt")
+            .add_filter("Text log", &["txt"])
+            .save_file()
+        else {
+            return;
+        };
+        use std::fmt::Write;
+        let mut output = format!(
+            "DefendTClod {}\nExported: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            platform::local_time()
+        );
+        let _ = writeln!(
+            output,
+            "Protection: {:?}\nNetwork subscription error: {:?}",
+            self.guard.as_ref().map(|guard| guard.status()),
+            self.network.error
+        );
+        let _ = writeln!(
+            output,
+            "Network generation: {}\nLast message: {}\n",
+            self.network.signal.versions().0,
+            self.message
+        );
+        if let Some(report) = platform::ServiceGuard::diagnostic_report() {
+            let _ = writeln!(output, "Service report:\n{report}\n");
+        }
+        for event in self.events.iter().rev() {
+            let _ = writeln!(
+                output,
+                "[{}] {} — {}",
+                event.time, event.title, event.detail
+            );
+        }
+        self.message = match std::fs::write(&path, output) {
+            Ok(()) => "Diagnostics exported.".into(),
+            Err(error) => format!("Could not export diagnostics: {error}"),
+        };
+    }
     fn settings(&mut self, ui: &mut Ui) {
+        card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(bold("Diagnostics", 19.0));
+            ui.label(secondary(
+                "Export activity and the latest service report. May include IP addresses.",
+            ));
+            if ui.add(outline("Export diagnostic log")).clicked() {
+                self.export_diagnostics();
+            }
+        });
+        ui.add_space(12.0);
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(bold("Notifications", 19.0));
@@ -1101,6 +1166,7 @@ impl App {
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(bold("Application behavior", 19.0));
+            if ui.add_enabled(self.guard.is_none(), outline("Refresh application paths")).clicked() { self.refresh_application_paths(); }
             ui.horizontal(|ui| {
                 ui.label(secondary("Public IP fallback interval"));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| { ui.label(bold("2 seconds", 15.0)); });
@@ -1209,6 +1275,9 @@ impl eframe::App for App {
             self.record_ip_change(observed);
         }
         let status = self.guard.as_ref().map(|guard| guard.status());
+        if let Some(tray) = &self.tray {
+            tray.set_status(status.as_ref());
+        }
         egui::SidePanel::left("navigation")
             .exact_width(195.0)
             .resizable(false)

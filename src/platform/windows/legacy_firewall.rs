@@ -21,15 +21,17 @@ fn powershell(script: &str) -> Command {
 pub fn set_fallback_block(apps: &[PathBuf], blocked: bool) -> Result<(), String> {
     for path in apps {
         let rule_name = format!(
-            "DefendTClod-{:x}",
+            "{}-{:x}",
+            super::PRODUCT_NAMESPACE,
             Sha256::digest(normalized_path(path).as_bytes())
         );
         let script = if blocked {
-            r#"$ErrorActionPreference='Stop'; $rule=Get-NetFirewallRule -ErrorAction Stop | Where-Object { $_.Name -eq $env:DTC_RULE }; if ($null -eq $rule) { New-NetFirewallRule -Name $env:DTC_RULE -DisplayName 'DefendTClod application block' -Group 'DefendTClod' -Direction Outbound -Action Block -Profile Any -Program $env:DTC_APP -Enabled True | Out-Null } else { Enable-NetFirewallRule -Name $env:DTC_RULE }; exit 0"#
+            r#"$ErrorActionPreference='Stop'; $rule=Get-NetFirewallRule -ErrorAction Stop | Where-Object { $_.Name -eq $env:DTC_RULE }; if ($null -eq $rule) { New-NetFirewallRule -Name $env:DTC_RULE -DisplayName 'DefendTClod application block' -Group $env:DTC_GROUP -Direction Outbound -Action Block -Profile Any -Program $env:DTC_APP -Enabled True | Out-Null } else { Enable-NetFirewallRule -Name $env:DTC_RULE }; exit 0"#
         } else {
             r#"$ErrorActionPreference='Stop'; $rule=Get-NetFirewallRule -ErrorAction Stop | Where-Object { $_.Name -eq $env:DTC_RULE }; if ($null -ne $rule) { $rule | Remove-NetFirewallRule -ErrorAction Stop }; exit 0"#
         };
         let output = powershell(script)
+            .env("DTC_GROUP", super::PRODUCT_NAMESPACE)
             .env("DTC_RULE", rule_name)
             .env("DTC_APP", path)
             .output()
@@ -78,8 +80,9 @@ impl Drop for Notifications {
 
 pub fn reset_own_rules() -> Result<(), String> {
     wfp::reset_own_filters()?;
-    let script = "$ErrorActionPreference='Stop'; Get-NetFirewallRule -ErrorAction Stop | Where-Object Group -eq 'DefendTClod' | Remove-NetFirewallRule -ErrorAction Stop; exit 0";
+    let script = "$ErrorActionPreference='Stop'; Get-NetFirewallRule -ErrorAction Stop | Where-Object Group -eq $env:DTC_GROUP | Remove-NetFirewallRule -ErrorAction Stop; exit 0";
     let output = powershell(script)
+        .env("DTC_GROUP", super::PRODUCT_NAMESPACE)
         .output()
         .map_err(|error| error.to_string())?;
     if output.status.success() {

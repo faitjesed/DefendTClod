@@ -1,3 +1,9 @@
+// Test builds use independent SCM, registry, ETW and firewall namespaces.
+#[cfg(not(feature = "integration-test"))]
+const PRODUCT_NAMESPACE: &str = "DefendTClod";
+#[cfg(feature = "integration-test")]
+const PRODUCT_NAMESPACE: &str = "DefendTClod-Test";
+
 mod desktop;
 mod instance;
 mod legacy_firewall;
@@ -21,6 +27,6 @@ pub(crate) use wfp::{remove_blocks, Policy, ProbeFence};
 
 mod service;
 pub(crate) use service::{
-    dispatch as dispatch_service, journal_processes, recover as recover_service,
-    reset as reset_service, ServiceGuard,
+    dispatch as dispatch_service, journal_active_profile, journal_processes,
+    recover as recover_service, reset as reset_service, ServiceGuard,
 };

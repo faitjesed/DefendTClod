@@ -20,9 +20,11 @@ pub enum Status {
 
 pub struct Guard {
     status: Arc<Mutex<Status>>,
+    revocation_us: Arc<Mutex<Option<u64>>>,
     stop: Option<mpsc::Sender<StopRequest>>,
     worker: Option<JoinHandle<()>>,
     probe_worker: Option<JoinHandle<()>>,
+    path_worker: Option<JoinHandle<()>>,
     observation: Arc<Mutex<Observation>>,
     network: Arc<platform::NetworkEvents>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
@@ -38,6 +40,8 @@ impl Guard {
     pub fn start(profile: Profile, network: Arc<platform::NetworkEvents>) -> Self {
         let status = Arc::new(Mutex::new(Status::Checking));
         let shared_status = status.clone();
+        let revocation_us = Arc::new(Mutex::new(None));
+        let shared_revocation = revocation_us.clone();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let target = ProbeTarget {
             adapter: profile.adapter.clone(),
@@ -47,13 +51,57 @@ impl Guard {
             ip_monitor::watch_probe(network.clone(), Some(target), cancelled.clone());
         let probe = observation.clone();
         let events = network.clone();
+        let originals = profile.apps.clone();
+        let path_cancelled = cancelled.clone();
+        let path_events = network.clone();
+        let (updates, paths) = mpsc::channel();
+        let path_worker = thread::spawn(move || {
+            use std::sync::atomic::Ordering;
+            let mut reported: Vec<std::path::PathBuf> = Vec::new();
+            while !path_cancelled.load(Ordering::Acquire) {
+                let mut discovered = Vec::new();
+                for original in &originals {
+                    for candidate in platform::version_candidates(original) {
+                        if !reported
+                            .iter()
+                            .any(|known| platform::same_path(known, &candidate))
+                        {
+                            reported.push(candidate.clone());
+                            discovered.push(candidate);
+                        }
+                    }
+                }
+                if !discovered.is_empty() {
+                    if updates.send(discovered).is_err() {
+                        break;
+                    }
+                    path_events.signal.wake();
+                }
+                let epoch = path_events.signal.versions().0;
+                path_events
+                    .signal
+                    .wait_network(epoch, Duration::from_millis(250), &path_cancelled);
+            }
+        });
         let (stop, receiver) = mpsc::channel();
-        let worker = thread::spawn(move || run(profile, probe, events, shared_status, receiver));
+        let worker = thread::spawn(move || {
+            run(
+                profile,
+                probe,
+                events,
+                shared_status,
+                shared_revocation,
+                receiver,
+                paths,
+            )
+        });
         Self {
             status,
+            revocation_us,
             stop: Some(stop),
             worker: Some(worker),
             probe_worker: Some(probe_worker),
+            path_worker: Some(path_worker),
             observation,
             network,
             cancelled,
@@ -71,6 +119,9 @@ impl Guard {
             return Status::Error("Protection worker terminated unexpectedly".into());
         }
         status
+    }
+    pub fn revocation_us(&self) -> Option<u64> {
+        *self.revocation_us.lock().unwrap()
     }
     pub fn observation(&self) -> (Option<IpAddr>, Option<u64>) {
         let sample = self.observation.lock().unwrap();
@@ -104,6 +155,9 @@ impl Drop for Guard {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        if let Some(worker) = self.path_worker.take() {
+            let _ = worker.join();
+        }
         if let Some(worker) = self.probe_worker.take() {
             let _ = worker.join();
         }
@@ -111,11 +165,13 @@ impl Drop for Guard {
 }
 
 fn run(
-    profile: Profile,
+    mut profile: Profile,
     observation: Arc<Mutex<Observation>>,
     network: Arc<platform::NetworkEvents>,
     status: Arc<Mutex<Status>>,
+    revocation_us: Arc<Mutex<Option<u64>>>,
     stop: mpsc::Receiver<StopRequest>,
+    paths: mpsc::Receiver<Vec<std::path::PathBuf>>,
 ) {
     let expected = profile.ip.trim().parse::<IpAddr>().expect("validated IP");
     let mut system = platform::ProcessTerminator::new();
@@ -225,7 +281,11 @@ fn run(
                 }
             }
         }
-        let verified = if network.error.is_none() && legacy_clean && !profile.adapter.is_empty() {
+        let verified = if network.error.is_none()
+            && !network.signal.is_suspended()
+            && legacy_clean
+            && !profile.adapter.is_empty()
+        {
             observation
                 .lock()
                 .unwrap()
@@ -239,9 +299,11 @@ fn run(
                 && (allowed_epoch != verified.map(|interface_id| (epoch, interface_id))
                     || network.signal.versions().0 != epoch)
             {
+                let started = Instant::now();
                 match engine.block() {
                     Ok(()) => {
                         allowed_epoch = None;
+                        *revocation_us.lock().unwrap() = Some(started.elapsed().as_micros() as u64);
                     }
                     Err(error) => {
                         filter_error = Some(error);
@@ -273,9 +335,11 @@ fn run(
                 }
             }
             if blocked && allowed_epoch.is_some() {
+                let started = Instant::now();
                 match engine.block() {
                     Ok(()) => {
                         allowed_epoch = None;
+                        *revocation_us.lock().unwrap() = Some(started.elapsed().as_micros() as u64);
                     }
                     Err(error) => {
                         filter_error = Some(error);
@@ -288,12 +352,22 @@ fn run(
             }
         }
         let current_process_epoch = network.signal.process_epoch();
-        if current_process_epoch != process_epoch
+        let pending_updates: Vec<_> = paths
+            .try_iter()
+            .flatten()
+            .filter(|candidate| {
+                !filter_apps
+                    .iter()
+                    .any(|existing| platform::same_path(existing, candidate))
+            })
+            .collect();
+        if !pending_updates.is_empty()
+            || current_process_epoch != process_epoch
             || last_terminate.elapsed() >= Duration::from_millis(if blocked { 75 } else { 250 })
         {
             system.observe(&profile.apps);
             let current = system.tracked();
-            if current != tracked {
+            if current != tracked || !pending_updates.is_empty() {
                 if let Err(error) = platform::journal_processes(&current) {
                     filter_error = Some(format!("Cannot journal protected processes: {error}"));
                 } else {
@@ -302,19 +376,48 @@ fn run(
                         .map(|process| process.executable())
                         .filter(|path| {
                             platform::is_executable(path)
-                                && profile
-                                    .apps
-                                    .iter()
-                                    .any(|root| platform::is_app_helper(root, path))
+                                && profile.apps.iter().any(|root| {
+                                    platform::is_app_helper(root, path)
+                                        || platform::is_version_replacement(root, path)
+                                        || platform::package_family_name(root)
+                                            .zip(platform::package_family_name(path))
+                                            .is_some_and(|(first, second)| {
+                                                first.eq_ignore_ascii_case(&second)
+                                            })
+                                })
                                 && !filter_apps
                                     .iter()
                                     .any(|existing| platform::same_path(existing, path))
                         })
                         .map(|path| path.to_owned())
                         .collect();
+                    discovered.extend(pending_updates);
                     discovered.sort_by_key(|path| path.to_string_lossy().to_lowercase());
                     discovered.dedup_by(|first, second| platform::same_path(first, second));
                     if !discovered.is_empty() {
+                        let replacements: Vec<_> = discovered
+                            .iter()
+                            .filter(|path| {
+                                profile
+                                    .apps
+                                    .iter()
+                                    .any(|root| platform::is_version_replacement(root, path))
+                            })
+                            .cloned()
+                            .collect();
+                        if !replacements.is_empty() {
+                            profile.apps.extend(replacements);
+                            if let Err(error) = platform::journal_active_profile(&profile) {
+                                if let Some(engine) = policy.as_mut() {
+                                    let _ = engine.block();
+                                }
+                                system.terminate_observed();
+                                *status.lock().unwrap() = Status::Error(format!(
+                                    "Cannot journal updated applications: {error}"
+                                ));
+                                return;
+                            }
+                        }
                         let extension = if let Some(engine) = policy.as_mut() {
                             engine.extend(&discovered).and_then(|()| {
                                 if let Some((verified_epoch, interface)) = allowed_epoch {

@@ -75,6 +75,12 @@ pub(super) fn watch_probe(
         let mut fence = None;
         while !cancelled.load(Ordering::Acquire) {
             let epoch = network.signal.versions().0;
+            if network.signal.is_suspended() {
+                network
+                    .signal
+                    .wait_network(epoch, Duration::from_secs(2), &cancelled);
+                continue;
+            }
             let (ip, interface_id) = probe(target.as_ref(), endpoint, &mut fence);
             endpoint = endpoint.wrapping_add(1);
             if cancelled.load(Ordering::Acquire) {

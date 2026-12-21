@@ -55,13 +55,11 @@ pub(super) struct ProbeTarget {
     pub(super) expected: IpAddr,
 }
 
-pub fn watch_ip(network: Arc<platform::NetworkEvents>) -> Arc<Mutex<Observation>> {
-    watch_probe(
-        network,
-        None,
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    )
-    .0
+pub fn watch_ip(
+    network: Arc<platform::NetworkEvents>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+) -> (Arc<Mutex<Observation>>, JoinHandle<()>) {
+    watch_probe(network, None, cancelled)
 }
 
 pub(super) fn watch_probe(

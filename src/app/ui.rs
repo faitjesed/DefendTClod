@@ -406,13 +406,15 @@ impl App {
                     .insert(0, ActivityEvent::new(title, detail, color));
                 self.events.truncate(100);
                 if self.config.notifications && status == Status::Allowed {
-                    platform::notify("Required IP restored. Protected apps are available.");
+                    self.notifications
+                        .notify("Required IP restored. Protected apps are available.");
                 }
                 if self.config.notifications
                     && status == Status::Blocked
                     && self.last_status == Some(Status::Allowed)
                 {
-                    platform::notify("IP changed. Protected apps have been blocked.");
+                    self.notifications
+                        .notify("IP changed. Protected apps have been blocked.");
                 }
             }
             self.last_status = Some(status.clone());
@@ -1122,7 +1124,7 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| { ui.label(bold(platform::NETWORK_ENGINE_LABEL, 14.0)); });
             });
             ui.separator();
-            ui.label(secondary("Keep DefendTClod running to monitor changes. Closing it while protected leaves firewall blocks enabled."));
+            ui.label(secondary("Closing or minimizing the window keeps protection running in the system tray. Exit closes protected applications and removes protection rules before quitting."));
         });
         ui.add_space(12.0);
         card().show(ui, |ui| {
@@ -1151,7 +1153,9 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(250));
+        self.handle_tray_exit();
         self.update_status();
+        self.finish_tray_exit();
         if let Some((index, adapter, receiver)) = &self.ip_capture {
             match receiver.try_recv() {
                 Ok(result) => {

@@ -2,7 +2,7 @@
 
 > An application-level kill switch for Windows that restricts selected programs to an approved public IP address and trusted network interface.
 
-**Version 0.2.0** · Windows 10/11 · Rust
+**Version 0.3.0** · Windows 10/11 · Rust
 
 DefendTClod protects selected applications, such as Claude Desktop and ChatGPT, whenever their VPN connection cannot be verified. Users configure an approved public IP address, a trusted network adapter, and a list of executable files. DefendTClod installs Windows Filtering Platform (WFP) rules, listens for Windows network events, and terminates protected processes when the approved connection is lost.
 
@@ -29,7 +29,10 @@ DefendTClod protects selected applications, such as Claude Desktop and ChatGPT, 
 - Process-start monitoring through Event Tracing for Windows (ETW), backed by a periodic process watchdog.
 - Notifications when the approved IP address becomes unavailable or returns.
 - A session-local activity log for public IP changes and protection events.
-- Persistent blocking rules that remain after DefendTClod closes while protection is enabled.
+- Persistent blocking rules that remain after an unexpected application termination while protection is enabled.
+- System tray operation with a native dark menu, styled to match DefendTClod.
+- Safe tray exit that closes protected applications before removing their protection rules and saves the disabled state.
+- Explicit shutdown of background monitoring and notification processes during application exit.
 - An emergency command for removing DefendTClod protection rules.
 
 ## Quick start
@@ -75,6 +78,15 @@ The example IP address is reserved for documentation. Use your actual VPN public
 | **Settings** | Manage notifications, inspect Windows network event and ETW status, view WFP information, and open the profiles folder. |
 
 The active profile and executable list can be edited while protection is disabled. This keeps the saved profile and installed system rules consistent.
+
+### System tray
+
+- Click the window's close or minimize button to hide it. Network and process monitoring continue in the background.
+- Double-click the tray icon, or right-click it and select **Open DefendTClod**, to restore the window.
+- Select **Exit** from the tray menu to quit DefendTClod. When protection is active, it first revokes temporary network permits, terminates the protected applications, verifies that their processes have closed, and removes the protection rules. It saves the disabled state before quitting.
+- If a protected process cannot be terminated or rule cleanup fails, the application stays open, reports the error, and retries cleanup. It does not report a successful exit while cleanup remains pending.
+
+Turning off the **Protection** toggle removes the protection rules while leaving running applications open. To keep protection active, hide the window in the tray.
 
 ## How protection works
 
@@ -124,8 +136,10 @@ When the trusted adapter becomes available again, DefendTClod checks the externa
 
 | Scenario | Behavior |
 | --- | --- |
-| Protection is turned off using the toggle | DefendTClod removes its protection rules and applications become available. |
-| The window is closed while protection is enabled | Persistent WFP blocks remain and temporary allow filters are removed. |
+| Protection is turned off using the toggle | DefendTClod removes its protection rules. Running applications remain open. |
+| The window is closed or minimized while protection is enabled | The window hides in the system tray and protection continues running. |
+| Exit is selected from the system tray while protection is enabled | Protected applications are terminated, protection rules are removed, the disabled state is saved, and DefendTClod exits. If cleanup fails, the application stays open and reports the error. |
+| Exit is selected while protection is disabled | DefendTClod closes without terminating the applications in the profile. |
 | The DefendTClod process crashes | The dynamic WFP session ends and persistent filters remain. IP monitoring and process termination stop. |
 | DefendTClod is opened again | A profile saved with protection enabled reactivates protection. |
 | The VPN disconnects before the public IP has been rechecked | WFP blocks connections that fail the trusted-interface conditions. |
@@ -146,7 +160,7 @@ The **Process** column displays `Running`, `Not detected`, or `Checking`. It rep
 
 ### Reaction timing
 
-| Mechanism | Version 0.2.0 configuration |
+| Mechanism | Version 0.3.0 configuration |
 | --- | --- |
 | Windows network events | Event-driven processing of network changes. |
 | Routine public IP fallback check | 2 seconds after the previous request completes. |
@@ -192,6 +206,7 @@ flowchart LR
 | `src/platform/windows/legacy_firewall.rs` | Legacy firewall fallback, migration and notifications. |
 | `src/platform/windows/desktop.rs` | Platform desktop integration, file paths, fonts, and time. |
 | `src/platform/windows/instance.rs` | Single-instance enforcement and native messages. |
+| `src/platform/windows/tray.rs` | Windows system tray icon, menu, and window visibility handling. |
 | `build.rs` | Windows administrator manifest and application resources. |
 | `assets/` | Application icon assets. |
 
@@ -245,7 +260,7 @@ The normal way to disable protection is through the toggle in **Overview**. Wait
 
 If a profile fails to load, the application crashes, or blocking rules remain on the system:
 
-1. Close all DefendTClod instances.
+1. Exit all DefendTClod instances using the system tray menu. If the application is unresponsive or cannot exit because of a cleanup error, end the DefendTClod process using Task Manager before running the recovery command.
 2. Open PowerShell or Windows Terminal with administrator privileges.
 3. Navigate to the folder containing `DefendTClod.exe`.
 4. Run:
@@ -273,14 +288,18 @@ cargo test --release --locked
 cargo test --release --locked -- --ignored --test-threads=1
 ```
 
-### Verified in version 0.2.0
+### Verified in version 0.3.0
 
 | Test | Result |
 | --- | --- |
-| Unit tests for IP observations, network generations, process matching, and WFP filter identifiers | 6 passed |
+| Unit tests for IP observations, network generations, process matching, profile compatibility, and WFP filter identifiers | 7 passed |
 | Windows network event subscriptions and delivery of an ETW process-start event | Passed |
 | WFP filter installation, actual rejection of a disposable executable's local TCP connection, continued blocking of an untrusted route, and filter removal | Passed |
 | Desktop GUI startup | Verified |
+| System tray close, minimize, restore, and Exit actions | Verified |
+| Safe tray Exit with a temporary protected executable: blocked before exit, disabled state saved, TCP connection available afterward | Passed |
+| GUI shutdown with idle monitoring enabled | Passed |
+| Windows shutdown after use of DefendTClod | Requires further verification |
 | Successful application traffic through the user's specific verified VPN | Requires testing |
 | Measured blocking and process-exit latency during a sudden VPN disconnection | Requires testing |
 | Leak testing of existing TCP/UDP connections during network transitions | Requires testing |
@@ -298,7 +317,7 @@ The integration tests use a disposable executable and a local test server. The c
 
 ## Limitations and roadmap
 
-- DefendTClod currently runs its protection worker inside the desktop process. A separate Windows Service and automatic startup have yet to be implemented. Persistent WFP filters remain when the application closes, while monitoring and process termination stop.
+- DefendTClod currently runs its protection worker inside the desktop process. Hiding the window in the tray keeps this process running. A separate Windows Service and automatic startup have yet to be implemented. If the desktop process unexpectedly terminates while protected, persistent WFP filters remain, while monitoring and process termination stop.
 - System-level filtering targets the selected executable's full path. Additional child processes with different executable paths, delegated network traffic, proxy processes, and system DNS requests require separate consideration.
 - HTTP/SOCKS proxies and browser VPN extensions without a tunnel network adapter require a different protection design.
 - A VPN provider can change the public IP without producing a local Windows network event. In that case, detection time depends on HTTPS verification.

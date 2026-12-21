@@ -2,8 +2,7 @@ use super::{processes::normalized_path, wfp};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    process::Command,
-    thread,
+    process::{Child, Command},
 };
 fn powershell(script: &str) -> Command {
     let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
@@ -46,12 +45,35 @@ pub fn set_fallback_block(apps: &[PathBuf], blocked: bool) -> Result<(), String>
     Ok(())
 }
 
-pub fn notify(message: &str) {
-    let message = message.to_owned();
-    thread::spawn(move || {
+#[derive(Default)]
+pub struct Notifications {
+    children: Vec<Child>,
+}
+
+impl Notifications {
+    pub fn notify(&mut self, message: &str) {
+        self.children
+            .retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
         let script = r#"Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $icon=New-Object System.Windows.Forms.NotifyIcon; $icon.Icon=[System.Drawing.SystemIcons]::Shield; $icon.Visible=$true; $icon.ShowBalloonTip(5000, 'DefendTClod', $env:DTC_MESSAGE, [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Seconds 6; $icon.Dispose()"#;
-        let _ = powershell(script).env("DTC_MESSAGE", message).status();
-    });
+        if let Ok(child) = powershell(script).env("DTC_MESSAGE", message).spawn() {
+            self.children.push(child);
+        }
+    }
+
+    pub fn stop(&mut self) {
+        for mut child in self.children.drain(..) {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+impl Drop for Notifications {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 pub fn reset_own_rules() -> Result<(), String> {

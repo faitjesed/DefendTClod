@@ -20,12 +20,18 @@ pub enum Status {
 
 pub struct Guard {
     status: Arc<Mutex<Status>>,
-    stop: Option<mpsc::Sender<()>>,
+    stop: Option<mpsc::Sender<StopRequest>>,
     worker: Option<JoinHandle<()>>,
     probe_worker: Option<JoinHandle<()>>,
     observation: Arc<Mutex<Observation>>,
     network: Arc<platform::NetworkEvents>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopRequest {
+    Disable,
+    Exit,
 }
 
 impl Guard {
@@ -65,8 +71,16 @@ impl Guard {
         )
     }
     pub fn stop(&self) {
+        self.request_stop(StopRequest::Disable);
+    }
+
+    pub fn stop_and_close_apps(&self) {
+        self.request_stop(StopRequest::Exit);
+    }
+
+    fn request_stop(&self, request: StopRequest) {
         if let Some(stop) = &self.stop {
-            let _ = stop.send(());
+            let _ = stop.send(request);
             self.network.signal.wake();
         }
     }
@@ -92,7 +106,7 @@ fn run(
     observation: Arc<Mutex<Observation>>,
     network: Arc<platform::NetworkEvents>,
     status: Arc<Mutex<Status>>,
-    stop: mpsc::Receiver<()>,
+    stop: mpsc::Receiver<StopRequest>,
 ) {
     let expected = profile.ip.trim().parse::<IpAddr>().expect("validated IP");
     let mut system = platform::ProcessTerminator::new();
@@ -103,14 +117,16 @@ fn run(
     let mut allowed_epoch = None;
     let mut legacy_block = false;
     let mut legacy_clean = false;
-    let mut stopping = false;
+    let mut stopping = None;
     let mut last_terminate = Instant::now() - Duration::from_secs(1);
     let mut process_epoch = network.signal.process_epoch();
     loop {
         let (epoch, wake) = network.signal.versions();
         match stop.try_recv() {
-            Ok(()) => {
-                stopping = true;
+            Ok(request) => {
+                if stopping != Some(StopRequest::Exit) {
+                    stopping = Some(request);
+                }
                 next_retry = Instant::now();
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -125,19 +141,27 @@ fn run(
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        if stopping {
+        if let Some(request) = stopping {
             if Instant::now() >= next_retry {
                 let clear = (|| {
                     if let Some(engine) = policy.as_mut() {
                         engine.block()?;
                     }
                     allowed_epoch = None;
+                    if request == StopRequest::Exit {
+                        system.terminate_and_confirm(&profile.apps)?;
+                        if !legacy_clean {
+                            platform::set_fallback_block(&profile.apps, false)?;
+                            legacy_clean = true;
+                        }
+                    }
                     match policy.as_mut() {
                         Some(engine) => engine.disarm(),
                         None => platform::remove_blocks(&profile.apps),
                     }?;
                     if !legacy_clean {
                         platform::set_fallback_block(&profile.apps, false)?;
+                        legacy_clean = true;
                     }
                     Ok(())
                 })();

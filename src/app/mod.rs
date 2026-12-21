@@ -16,9 +16,17 @@ use std::{
     sync::{Arc, Mutex},
 };
 struct App {
+    tray: Option<platform::Tray>,
+    exit_pending: bool,
+    exit_close_apps: bool,
     config: Config,
     config_path: PathBuf,
     observation: Arc<Mutex<Observation>>,
+    idle_cancelled: Arc<std::sync::atomic::AtomicBool>,
+    idle_worker: Option<std::thread::JoinHandle<()>>,
+    process_stop: std::sync::mpsc::Sender<()>,
+    process_worker: Option<std::thread::JoinHandle<()>>,
+    notifications: platform::Notifications,
     network: Arc<platform::NetworkEvents>,
     process_events: Result<platform::ProcessEvents, String>,
     adapters: Vec<Adapter>,
@@ -42,22 +50,42 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         ui::configure(&cc.egui_ctx);
         let config_path = platform::profiles_path();
-        let (config, message) = Config::load(&config_path);
+        let (config, mut message) = Config::load(&config_path);
+        let tray = match platform::Tray::new(cc) {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                if message.is_empty() {
+                    message = format!("System tray unavailable: {error}");
+                }
+                None
+            }
+        };
         let network = platform::NetworkEvents::start();
         let process_events = platform::ProcessEvents::start(network.signal.clone());
-        let observation = ip_monitor::watch_ip(network.clone());
+        let idle_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (observation, idle_worker) =
+            ip_monitor::watch_ip(network.clone(), idle_cancelled.clone());
+        let (processes, process_stop, process_worker) = platform::watch_processes();
         let adapters = platform::adapters().unwrap_or_default();
         let adapter_epoch = network.signal.versions().0;
         let mut app = Self {
+            tray,
+            exit_pending: false,
+            exit_close_apps: false,
             config,
             config_path,
             observation,
+            idle_cancelled,
+            idle_worker: Some(idle_worker),
+            process_stop,
+            process_worker: Some(process_worker),
+            notifications: platform::Notifications::default(),
             network,
             process_events,
             adapters,
             adapter_epoch,
             ip_capture: None,
-            processes: platform::watch_processes(),
+            processes,
             guard: None,
             message,
             last_status: None,
@@ -82,6 +110,9 @@ impl App {
     }
 
     fn start(&mut self) {
+        if self.exit_pending {
+            return;
+        }
         if self.ip_capture.is_some() {
             self.message = "Wait for the current adapter IP check to finish.".into();
             return;
@@ -113,6 +144,68 @@ impl App {
         }
         self.message.clear();
         self.guard = Some(Guard::start(profile, self.network.clone()));
+    }
+
+    fn handle_tray_exit(&mut self) {
+        if self
+            .tray
+            .as_ref()
+            .is_some_and(platform::Tray::take_exit_request)
+            && !self.exit_pending
+        {
+            self.exit_pending = true;
+            self.exit_close_apps = self.guard.is_some() || self.config.enabled;
+            if let Some(guard) = &self.guard {
+                self.message =
+                    "Closing protected applications and removing protection rules…".into();
+                guard.stop_and_close_apps();
+            }
+        }
+    }
+
+    fn finish_tray_exit(&mut self) {
+        if !self.exit_pending || self.guard.is_some() {
+            return;
+        }
+        if self.exit_close_apps {
+            let apps = &self.config.profiles[self.config.selected].apps;
+            if let Err(error) = platform::ProcessTerminator::new().terminate_and_confirm(apps) {
+                self.message = error;
+                return;
+            }
+            // Covers a saved active profile whose guard could not be initialized.
+            if self.config.enabled {
+                if let Err(error) = platform::reset_own_rules() {
+                    self.message = error;
+                    return;
+                }
+                self.config.enabled = false;
+            }
+            if !self.save() {
+                return;
+            }
+        }
+        if let Some(tray) = &self.tray {
+            tray.finish_exit();
+        }
+        self.exit_pending = false;
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.idle_cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.process_stop.send(());
+        self.network.signal.wake();
+        self.notifications.stop();
+        self.guard.take();
+        if let Some(worker) = self.idle_worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(worker) = self.process_worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

@@ -31,10 +31,15 @@ impl ProcessSnapshot {
     }
 }
 
-pub fn watch_processes() -> Arc<Mutex<ProcessSnapshot>> {
+pub fn watch_processes() -> (
+    Arc<Mutex<ProcessSnapshot>>,
+    std::sync::mpsc::Sender<()>,
+    thread::JoinHandle<()>,
+) {
     let snapshot = Arc::new(Mutex::new(ProcessSnapshot::default()));
     let shared = snapshot.clone();
-    thread::spawn(move || {
+    let (stop, receiver) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
         let mut system = System::new();
         loop {
             system.refresh_processes_specifics(
@@ -51,10 +56,15 @@ pub fn watch_processes() -> Arc<Mutex<ProcessSnapshot>> {
                 paths,
                 checked: Some(Instant::now()),
             };
-            thread::sleep(Duration::from_secs(1));
+            if !matches!(
+                receiver.recv_timeout(Duration::from_secs(1)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                break;
+            }
         }
     });
-    snapshot
+    (snapshot, stop, worker)
 }
 
 pub fn find_claude() -> Vec<std::path::PathBuf> {
@@ -94,6 +104,28 @@ impl ProcessTerminator {
                 process.kill();
             }
         }
+    }
+
+    pub fn terminate_and_confirm(&mut self, apps: &[PathBuf]) -> Result<(), String> {
+        self.terminate(apps);
+        self.0.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+        );
+        for (pid, process) in self.0.processes() {
+            if pid.as_u32() != std::process::id()
+                && process
+                    .exe()
+                    .is_some_and(|exe| apps.iter().any(|app| same_path(app, exe)))
+            {
+                return Err(format!(
+                    "Waiting for protected application to close: {}",
+                    process.name().to_string_lossy()
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

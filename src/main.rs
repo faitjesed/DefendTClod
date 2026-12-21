@@ -17,12 +17,21 @@ mod platform;
 
 #[cfg(target_os = "windows")]
 fn main() -> eframe::Result<()> {
-    let Some(_instance) = platform::acquire() else {
+    if std::env::args().any(|arg| arg == "--service") {
+        if platform::dispatch_service().is_err() {
+            std::process::exit(1);
+        }
         return Ok(());
-    };
+    }
+    if std::env::args().any(|arg| arg == "--service-recover") {
+        if platform::recover_service().is_err() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if std::env::args().any(|arg| arg == "--reset-protection") {
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-            platform::reset_own_rules().map_err(std::io::Error::other)?;
+            platform::reset_service().map_err(std::io::Error::other)?;
             core::config::Config::disable_after_reset(&platform::profiles_path())?;
             Ok(())
         })();
@@ -32,5 +41,8 @@ fn main() -> eframe::Result<()> {
         });
         return Ok(());
     }
+    let Some(_instance) = platform::acquire() else {
+        return Ok(());
+    };
     app::run()
 }

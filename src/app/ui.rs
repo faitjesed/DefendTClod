@@ -1,10 +1,6 @@
 use super::App;
 use crate::{
-    core::{
-        config::Profile,
-        ip_monitor,
-        protection::{Guard, Status},
-    },
+    core::{config::Profile, ip_monitor, protection::Status},
     platform,
 };
 use eframe::egui::{
@@ -419,9 +415,16 @@ impl App {
             }
             self.last_status = Some(status.clone());
             if status == Status::Stopped {
+                let recovered = guard.recovered();
                 self.guard = None;
                 self.config.enabled = false;
                 self.persist("Protection disabled.");
+                if recovered {
+                    self.notifications.notify(
+                        "DefendTClod recovered from a protection error. Network access restored.",
+                    );
+                    self.exit_pending = true;
+                }
             }
         }
     }
@@ -510,7 +513,9 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if toggle(ui, active) {
                             if let Some(guard) = &self.guard {
-                                guard.stop();
+                                if let Err(error) = guard.stop() {
+                                    self.message = error;
+                                }
                                 self.message = "Disabling protection…".into();
                             } else {
                                 self.start();
@@ -1104,10 +1109,9 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(secondary("Process monitoring"));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    match &self.process_events {
-                        Ok(events) if events.running() => { status_badge(ui, platform::PROCESS_EVENTS_LABEL, GREEN); }
-                        Ok(_) => { status_badge(ui, "Watchdog", AMBER).on_hover_text("ETW stopped; process scanning remains active."); }
-                        Err(error) => { status_badge(ui, "Watchdog", AMBER).on_hover_text(error); }
+
+                    {
+                        status_badge(ui, "Windows service", MUTED);
                     }
                 });
             });
@@ -1155,7 +1159,7 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(250));
         self.handle_tray_exit();
         self.update_status();
-        self.finish_tray_exit();
+        self.finish_tray_exit(ctx);
         if let Some((index, adapter, receiver)) = &self.ip_capture {
             match receiver.try_recv() {
                 Ok(result) => {
@@ -1204,7 +1208,7 @@ impl eframe::App for App {
         if age.is_some() {
             self.record_ip_change(observed);
         }
-        let status = self.guard.as_ref().map(Guard::status);
+        let status = self.guard.as_ref().map(|guard| guard.status());
         egui::SidePanel::left("navigation")
             .exact_width(195.0)
             .resizable(false)

@@ -9,7 +9,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Status {
     Checking,
     Allowed,
@@ -61,7 +61,16 @@ impl Guard {
     }
 
     pub fn status(&self) -> Status {
-        self.status.lock().unwrap().clone()
+        let status = self.status.lock().unwrap().clone();
+        if status != Status::Stopped
+            && self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished())
+        {
+            return Status::Error("Protection worker terminated unexpectedly".into());
+        }
+        status
     }
     pub fn observation(&self) -> (Option<IpAddr>, Option<u64>) {
         let sample = self.observation.lock().unwrap();
@@ -110,6 +119,8 @@ fn run(
 ) {
     let expected = profile.ip.trim().parse::<IpAddr>().expect("validated IP");
     let mut system = platform::ProcessTerminator::new();
+    let mut tracked = Vec::new();
+    let mut filter_apps = profile.apps.clone();
     let mut policy: Option<platform::Policy> = None;
     let mut filter_error = None;
     let mut next_retry = Instant::now();
@@ -134,7 +145,7 @@ fn run(
                     let _ = engine.block();
                 }
                 if policy.is_none() {
-                    let _ = platform::set_fallback_block(&profile.apps, true);
+                    let _ = platform::set_fallback_block(&filter_apps, true);
                 }
                 system.terminate(&profile.apps);
                 return;
@@ -151,16 +162,16 @@ fn run(
                     if request == StopRequest::Exit {
                         system.terminate_and_confirm(&profile.apps)?;
                         if !legacy_clean {
-                            platform::set_fallback_block(&profile.apps, false)?;
+                            platform::set_fallback_block(&filter_apps, false)?;
                             legacy_clean = true;
                         }
                     }
                     match policy.as_mut() {
                         Some(engine) => engine.disarm(),
-                        None => platform::remove_blocks(&profile.apps),
+                        None => platform::remove_blocks(&filter_apps),
                     }?;
                     if !legacy_clean {
-                        platform::set_fallback_block(&profile.apps, false)?;
+                        platform::set_fallback_block(&filter_apps, false)?;
                         legacy_clean = true;
                     }
                     Ok(())
@@ -181,7 +192,7 @@ fn run(
         }
         // Install persistent default-deny filters before any permits can exist.
         if policy.is_none() && Instant::now() >= next_retry {
-            match platform::Policy::arm(&profile.apps) {
+            match platform::Policy::arm(&filter_apps) {
                 Ok(new_policy) => {
                     policy = Some(new_policy);
                     armed = Instant::now();
@@ -190,7 +201,7 @@ fn run(
                 Err(error) => {
                     filter_error = Some(error);
                     if !legacy_block {
-                        legacy_block = platform::set_fallback_block(&profile.apps, true).is_ok();
+                        legacy_block = platform::set_fallback_block(&filter_apps, true).is_ok();
                     }
                     next_retry = Instant::now() + Duration::from_secs(2);
                 }
@@ -202,7 +213,7 @@ fn run(
             && allowed_epoch.is_none()
             && Instant::now() >= next_retry
         {
-            match platform::set_fallback_block(&profile.apps, false) {
+            match platform::set_fallback_block(&filter_apps, false) {
                 Ok(()) => {
                     legacy_clean = true;
                     legacy_block = false;
@@ -235,8 +246,7 @@ fn run(
                     Err(error) => {
                         filter_error = Some(error);
                         if !legacy_block {
-                            legacy_block =
-                                platform::set_fallback_block(&profile.apps, true).is_ok();
+                            legacy_block = platform::set_fallback_block(&filter_apps, true).is_ok();
                         }
                         legacy_clean = false;
                     }
@@ -270,8 +280,7 @@ fn run(
                     Err(error) => {
                         filter_error = Some(error);
                         if !legacy_block {
-                            legacy_block =
-                                platform::set_fallback_block(&profile.apps, true).is_ok();
+                            legacy_block = platform::set_fallback_block(&filter_apps, true).is_ok();
                         }
                         legacy_clean = false;
                     }
@@ -279,11 +288,64 @@ fn run(
             }
         }
         let current_process_epoch = network.signal.process_epoch();
-        if blocked
-            && (current_process_epoch != process_epoch
-                || last_terminate.elapsed() >= Duration::from_millis(75))
+        if current_process_epoch != process_epoch
+            || last_terminate.elapsed() >= Duration::from_millis(if blocked { 75 } else { 250 })
         {
-            system.terminate(&profile.apps);
+            system.observe(&profile.apps);
+            let current = system.tracked();
+            if current != tracked {
+                if let Err(error) = platform::journal_processes(&current) {
+                    filter_error = Some(format!("Cannot journal protected processes: {error}"));
+                } else {
+                    let mut discovered: Vec<_> = current
+                        .iter()
+                        .map(|process| process.executable())
+                        .filter(|path| {
+                            platform::is_executable(path)
+                                && profile
+                                    .apps
+                                    .iter()
+                                    .any(|root| platform::is_app_helper(root, path))
+                                && !filter_apps
+                                    .iter()
+                                    .any(|existing| platform::same_path(existing, path))
+                        })
+                        .map(|path| path.to_owned())
+                        .collect();
+                    discovered.sort_by_key(|path| path.to_string_lossy().to_lowercase());
+                    discovered.dedup_by(|first, second| platform::same_path(first, second));
+                    if !discovered.is_empty() {
+                        let extension = if let Some(engine) = policy.as_mut() {
+                            engine.extend(&discovered).and_then(|()| {
+                                if let Some((verified_epoch, interface)) = allowed_epoch {
+                                    if network.signal.versions().0 == verified_epoch {
+                                        return engine.allow(interface, expected.is_ipv4());
+                                    }
+                                }
+                                allowed_epoch = None;
+                                blocked = true;
+                                Ok(())
+                            })
+                        } else {
+                            Ok(())
+                        };
+                        match extension {
+                            Ok(()) => {
+                                filter_apps.extend(discovered);
+                            }
+                            Err(error) => {
+                                filter_error = Some(error);
+                                allowed_epoch = None;
+                                blocked = true;
+                            }
+                        }
+                    }
+                    tracked = current;
+                }
+            }
+            if blocked {
+                system.terminate_observed();
+            }
             last_terminate = Instant::now();
         }
         process_epoch = current_process_epoch;

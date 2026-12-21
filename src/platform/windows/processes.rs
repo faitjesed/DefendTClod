@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
@@ -81,44 +81,136 @@ pub fn find_claude() -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-pub struct ProcessTerminator(System);
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrackedProcess {
+    pid: u32,
+    started: u64,
+    exe: PathBuf,
+}
+impl TrackedProcess {
+    pub fn executable(&self) -> &Path {
+        &self.exe
+    }
+}
+
+// A WFP executable identity applies to every instance of that binary. Only
+// automatically extend the policy to helpers inside a selected app's directory.
+pub fn is_app_helper(root: &Path, candidate: &Path) -> bool {
+    if same_path(root, candidate) {
+        return false;
+    }
+    let Some(directory) = root.parent() else {
+        return false;
+    };
+    if directory.parent().is_none() {
+        return false;
+    }
+    let directory = normalized_path(directory);
+    if std::env::var_os("SystemRoot").is_some_and(|system| {
+        let system = normalized_path(Path::new(&system));
+        directory == system || directory.starts_with(&(system + "\\"))
+    }) {
+        return false;
+    }
+    normalized_path(candidate).starts_with(&(directory + "\\"))
+}
+pub struct ProcessTerminator {
+    system: System,
+    descendants: HashMap<sysinfo::Pid, u64>,
+}
 impl ProcessTerminator {
     pub fn new() -> Self {
-        Self(System::new())
+        Self {
+            system: System::new(),
+            descendants: HashMap::new(),
+        }
     }
-    pub fn terminate(&mut self, apps: &[PathBuf]) {
-        let system = &mut self.0;
-        system.refresh_processes_specifics(
+
+    pub fn observe(&mut self, apps: &[PathBuf]) {
+        self.system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
             ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
         );
-        for (pid, process) in system.processes() {
-            if pid.as_u32() == std::process::id() {
-                continue;
-            }
+        let processes = self.system.processes();
+        self.descendants.retain(|pid, started| {
+            processes
+                .get(pid)
+                .is_some_and(|p| p.start_time() == *started)
+        });
+        for (pid, process) in processes {
             if process
                 .exe()
                 .is_some_and(|exe| apps.iter().any(|app| same_path(app, exe)))
             {
+                self.descendants.insert(*pid, process.start_time());
+            }
+        }
+        loop {
+            let before = self.descendants.len();
+            for (pid, process) in processes {
+                if process
+                    .parent()
+                    .and_then(|parent| self.descendants.get(&parent))
+                    .is_some_and(|started| *started <= process.start_time())
+                {
+                    self.descendants.insert(*pid, process.start_time());
+                }
+            }
+            if before == self.descendants.len() {
+                break;
+            }
+        }
+        self.descendants
+            .retain(|pid, _| pid.as_u32() != std::process::id());
+    }
+
+    pub fn tracked(&self) -> Vec<TrackedProcess> {
+        let mut tracked: Vec<_> = self
+            .descendants
+            .iter()
+            .filter_map(|(pid, started)| {
+                let process = self.system.process(*pid)?;
+                Some(TrackedProcess {
+                    pid: pid.as_u32(),
+                    started: *started,
+                    exe: process.exe()?.to_owned(),
+                })
+            })
+            .collect();
+        tracked.sort_by_key(|process| process.pid);
+        tracked
+    }
+
+    pub fn restore(&mut self, tracked: &[TrackedProcess]) {
+        self.observe(&[]);
+        for entry in tracked {
+            let pid = sysinfo::Pid::from_u32(entry.pid);
+            if self.system.process(pid).is_some_and(|process| {
+                process.start_time() == entry.started
+                    && process.exe().is_some_and(|exe| same_path(exe, &entry.exe))
+            }) {
+                self.descendants.insert(pid, entry.started);
+            }
+        }
+        self.observe(&[]);
+    }
+    pub fn terminate(&mut self, apps: &[PathBuf]) {
+        self.observe(apps);
+        self.terminate_observed();
+    }
+    pub fn terminate_observed(&mut self) {
+        for pid in self.descendants.keys() {
+            if let Some(process) = self.system.process(*pid) {
                 process.kill();
             }
         }
     }
-
     pub fn terminate_and_confirm(&mut self, apps: &[PathBuf]) -> Result<(), String> {
         self.terminate(apps);
-        self.0.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
-        );
-        for (pid, process) in self.0.processes() {
-            if pid.as_u32() != std::process::id()
-                && process
-                    .exe()
-                    .is_some_and(|exe| apps.iter().any(|app| same_path(app, exe)))
-            {
+        self.observe(apps);
+        for pid in self.descendants.keys() {
+            if let Some(process) = self.system.process(*pid) {
                 return Err(format!(
                     "Waiting for protected application to close: {}",
                     process.name().to_string_lossy()
@@ -132,6 +224,53 @@ impl ProcessTerminator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closes_fixture_process_tree() {
+        use std::os::windows::process::CommandExt;
+        let system_root = std::env::var_os("SystemRoot").unwrap();
+        let fixture =
+            std::env::temp_dir().join(format!("defendtclod-parent-{}.exe", std::process::id()));
+        std::fs::copy(
+            PathBuf::from(system_root).join("System32").join("cmd.exe"),
+            &fixture,
+        )
+        .unwrap();
+        let mut parent = std::process::Command::new(&fixture)
+            .creation_flags(0x08000000)
+            .args(["/d", "/c", "ping -n 25 127.0.0.1 > NUL"])
+            .spawn()
+            .unwrap();
+        let mut terminator = ProcessTerminator::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            terminator.observe(&[fixture.clone()]);
+            if terminator.descendants.len() >= 2 {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = parent.kill();
+                let _ = parent.wait();
+                let _ = std::fs::remove_file(&fixture);
+                panic!("Fixture child was not observed");
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(5);
+        while terminator
+            .terminate_and_confirm(&[fixture.clone()])
+            .is_err()
+        {
+            assert!(Instant::now() < deadline, "Fixture processes did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        println!(
+            "Fixture tree closed and confirmed in {:?}",
+            started.elapsed()
+        );
+        assert!(parent.wait().is_ok());
+        std::fs::remove_file(fixture).unwrap();
+    }
     #[test]
     fn windows_paths_match_by_full_path() {
         assert!(same_path(

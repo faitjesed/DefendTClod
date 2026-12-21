@@ -6,7 +6,6 @@ use std::{
 
 pub const NETWORK_ENGINE_LABEL: &str = "Windows Filtering Platform";
 pub const NETWORK_EVENTS_LABEL: &str = "Windows network events";
-pub const PROCESS_EVENTS_LABEL: &str = "ETW + watchdog";
 
 pub fn profiles_path() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()))

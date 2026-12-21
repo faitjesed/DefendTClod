@@ -5,11 +5,12 @@ use crate::{
         config::Config,
         ip_monitor::{self, Observation},
         network::Adapter,
-        protection::{Guard, Status},
+        protection::Status,
     },
     platform,
 };
 use eframe::egui;
+use platform::ServiceGuard as Guard;
 use std::{
     net::IpAddr,
     path::PathBuf,
@@ -18,7 +19,7 @@ use std::{
 struct App {
     tray: Option<platform::Tray>,
     exit_pending: bool,
-    exit_close_apps: bool,
+
     config: Config,
     config_path: PathBuf,
     observation: Arc<Mutex<Observation>>,
@@ -28,7 +29,7 @@ struct App {
     process_worker: Option<std::thread::JoinHandle<()>>,
     notifications: platform::Notifications,
     network: Arc<platform::NetworkEvents>,
-    process_events: Result<platform::ProcessEvents, String>,
+
     adapters: Vec<Adapter>,
     adapter_epoch: u64,
     ip_capture: Option<(
@@ -61,7 +62,7 @@ impl App {
             }
         };
         let network = platform::NetworkEvents::start();
-        let process_events = platform::ProcessEvents::start(network.signal.clone());
+
         let idle_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (observation, idle_worker) =
             ip_monitor::watch_ip(network.clone(), idle_cancelled.clone());
@@ -71,7 +72,7 @@ impl App {
         let mut app = Self {
             tray,
             exit_pending: false,
-            exit_close_apps: false,
+
             config,
             config_path,
             observation,
@@ -81,7 +82,7 @@ impl App {
             process_worker: Some(process_worker),
             notifications: platform::Notifications::default(),
             network,
-            process_events,
+
             adapters,
             adapter_epoch,
             ip_capture: None,
@@ -94,8 +95,27 @@ impl App {
             last_observed_ip: None,
             events: vec![ui::ActivityEvent::startup()],
         };
-        if app.config.enabled {
+        let migrate_active = app.config.enabled && !Guard::has_report();
+        app.guard = Guard::attach();
+        app.config.enabled = app.guard.is_some();
+        if let Some(profile) = Guard::active_profile() {
+            if let Some(index) = app
+                .config
+                .profiles
+                .iter()
+                .position(|candidate| candidate == &profile)
+            {
+                app.config.selected = index;
+            } else {
+                app.config.selected = app.config.profiles.len();
+                app.config.profiles.push(profile);
+            }
+        }
+
+        if migrate_active && app.guard.is_none() {
             app.start();
+        } else if app.guard.is_none() {
+            app.save();
         }
         app
     }
@@ -143,7 +163,14 @@ impl App {
             return;
         }
         self.message.clear();
-        self.guard = Some(Guard::start(profile, self.network.clone()));
+        match Guard::start(profile) {
+            Ok(guard) => self.guard = Some(guard),
+            Err(error) => {
+                self.config.enabled = false;
+                self.message = error;
+                self.save();
+            }
+        }
     }
 
     fn handle_tray_exit(&mut self) {
@@ -154,39 +181,27 @@ impl App {
             && !self.exit_pending
         {
             self.exit_pending = true;
-            self.exit_close_apps = self.guard.is_some() || self.config.enabled;
+
             if let Some(guard) = &self.guard {
                 self.message =
                     "Closing protected applications and removing protection rules…".into();
-                guard.stop_and_close_apps();
+                if let Err(error) = guard.stop_and_close_apps() {
+                    self.message = error;
+                    self.exit_pending = false;
+                }
             }
         }
     }
 
-    fn finish_tray_exit(&mut self) {
+    fn finish_tray_exit(&mut self, ctx: &egui::Context) {
         if !self.exit_pending || self.guard.is_some() {
             return;
         }
-        if self.exit_close_apps {
-            let apps = &self.config.profiles[self.config.selected].apps;
-            if let Err(error) = platform::ProcessTerminator::new().terminate_and_confirm(apps) {
-                self.message = error;
-                return;
-            }
-            // Covers a saved active profile whose guard could not be initialized.
-            if self.config.enabled {
-                if let Err(error) = platform::reset_own_rules() {
-                    self.message = error;
-                    return;
-                }
-                self.config.enabled = false;
-            }
-            if !self.save() {
-                return;
-            }
-        }
+        Guard::exit_idle();
         if let Some(tray) = &self.tray {
             tray.finish_exit();
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.exit_pending = false;
     }

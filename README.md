@@ -2,7 +2,7 @@
 
 > An application-level kill switch for Windows that restricts selected programs to an approved public IP address and trusted network interface.
 
-**Version 0.3.0** · Windows 10/11 · Rust
+**Version 0.4.0** · Windows 10/11 · Rust
 
 DefendTClod protects selected applications, such as Claude Desktop and ChatGPT, whenever their VPN connection cannot be verified. Users configure an approved public IP address, a trusted network adapter, and a list of executable files. DefendTClod installs Windows Filtering Platform (WFP) rules, listens for Windows network events, and terminates protected processes when the approved connection is lost.
 
@@ -29,7 +29,9 @@ DefendTClod protects selected applications, such as Claude Desktop and ChatGPT, 
 - Process-start monitoring through Event Tracing for Windows (ETW), backed by a periodic process watchdog.
 - Notifications when the approved IP address becomes unavailable or returns.
 - A session-local activity log for public IP changes and protection events.
-- Persistent blocking rules that remain after an unexpected application termination while protection is enabled.
+- Independent Windows Service with crash recovery managed by the Windows Service Control Manager (SCM).
+- Automatic recovery following a critical engine error, unexpected interface termination, or service crash: close protected processes, then remove DefendTClod filters.
+- Tracking of observed process descendants and WFP policy extension for discovered application-local helper executables.
 - System tray operation with a native dark menu, styled to match DefendTClod.
 - Safe tray exit that closes protected applications before removing their protection rules and saves the disabled state.
 - Explicit shutdown of background monitoring and notification processes during application exit.
@@ -52,7 +54,7 @@ DefendTClod protects selected applications, such as Claude Desktop and ChatGPT, 
 5. Enter the approved public IP address or select **Use current IP**. This action checks the address through the selected adapter.
 6. Select **Add application** to add the executables you want to protect. If Claude Desktop is running, **Find Claude** can detect it for you.
 7. Select **Save changes**.
-8. Open **Overview** and turn on protection.
+8. Open **Overview** and turn on protection. On first use, the elevated application installs the service in Windows Program Files and configures automatic recovery.
 9. Wait for **Protection active** and the **Allowed** network access status for the selected applications.
 
 Profiles created in earlier versions require a trusted adapter. If protection is already active, turn it off before editing the profile, then turn it back on.
@@ -92,7 +94,7 @@ Turning off the **Protection** toggle removes the protection rules while leaving
 
 ### 1. Enabling protection
 
-1. DefendTClod saves the selected profile and the enabled protection state.
+1. The desktop application saves the selected profile and submits it to the Windows Service. The service records the active profile before installing persistent filters.
 2. It installs persistent default-deny WFP filters for the selected executables at the IPv4 and IPv6 ALE Auth Connect and ALE Auth Receive/Accept layers.
 3. Temporary allow filters are withheld until the connection is verified.
 4. The IP monitor confirms the external IP address through the trusted VPN adapter. Access requires two consecutive successful observations made after the blocking rules were installed and within the current network configuration generation.
@@ -126,7 +128,7 @@ An HTTP request that starts before a network change and finishes afterward canno
 
 ### 4. Relaunch attempts while blocked
 
-ETW reports process-start events. DefendTClod checks the complete executable path and terminates matching protected processes. The fallback process watchdog runs at a 75 ms interval while protection is blocked. WFP continues enforcing the connection policy independently of process-termination timing.
+ETW reports process-start events. The Windows Service checks full executable paths, tracks observed descendants, and terminates matching protected processes and their known descendants. Discovered helper executables within a selected application directory are added to the WFP policy. The fallback process watchdog runs at a 75 ms interval while protection is blocked. WFP continues enforcing the connection policy independently of process-termination timing.
 
 ### 5. VPN recovery
 
@@ -140,8 +142,9 @@ When the trusted adapter becomes available again, DefendTClod checks the externa
 | The window is closed or minimized while protection is enabled | The window hides in the system tray and protection continues running. |
 | Exit is selected from the system tray while protection is enabled | Protected applications are terminated, protection rules are removed, the disabled state is saved, and DefendTClod exits. If cleanup fails, the application stays open and reports the error. |
 | Exit is selected while protection is disabled | DefendTClod closes without terminating the applications in the profile. |
-| The DefendTClod process crashes | The dynamic WFP session ends and persistent filters remain. IP monitoring and process termination stop. |
-| DefendTClod is opened again | A profile saved with protection enabled reactivates protection. |
+| The desktop process crashes | The service detects that its controller exited, closes protected processes, removes protection filters, and stops. |
+| The Windows Service crashes | Dynamic permissions disappear. The SCM runs an independent recovery command, which closes protected processes before removing persistent filters. |
+| DefendTClod is opened again after recovery | The saved profiles remain available. Protection must be enabled again. |
 | The VPN disconnects before the public IP has been rechecked | WFP blocks connections that fail the trusted-interface conditions. |
 
 ## Statuses and timing
@@ -160,7 +163,7 @@ The **Process** column displays `Running`, `Not detected`, or `Checking`. It rep
 
 ### Reaction timing
 
-| Mechanism | Version 0.3.0 configuration |
+| Mechanism | Version 0.4.0 configuration |
 | --- | --- |
 | Windows network events | Event-driven processing of network changes. |
 | Routine public IP fallback check | 2 seconds after the previous request completes. |
@@ -178,7 +181,14 @@ These are scheduling intervals in the implementation. They are separate from mea
 ```mermaid
 flowchart LR
     UI[egui UI] --> CFG[JSON profiles]
-    CFG --> CORE[Protection worker]
+    UI --> IPC[Administrator-only registry IPC]
+    IPC --> SVC[Windows Service]
+    SVC --> CORE[Protection worker]
+    SVC --> JOURNAL[Active profile and process journal]
+    SCM[Service Control Manager] --> REC[Recovery command]
+    JOURNAL --> REC
+    REC --> WFP
+    REC --> PROC
     WIN[Windows IP Helper events] --> CORE
     WIN --> MON[IP Monitor]
     MON --> CORE
@@ -186,7 +196,7 @@ flowchart LR
     CORE --> WFP[Windows Filtering Platform]
     CORE --> PROC[Process termination]
     WFP --> APP[Executable connection enforcement]
-    CORE --> UI
+    CORE --> IPC
 ```
 
 | Module | Responsibility |
@@ -199,6 +209,7 @@ flowchart LR
 | `src/core/ip_monitor.rs` | HTTPS verification, observation freshness and network generations. |
 | `src/core/protection.rs` | Protection worker, fail-closed state transitions and process enforcement. |
 | `src/platform/mod.rs` | Compile-time operating-system backend selection. |
+| `src/platform/windows/service.rs` | SCM service entry point, protected IPC, service installation, active-process journal, and crash recovery. |
 | `src/platform/windows/network.rs` | Windows IP Helper adapter enumeration and network event subscriptions. |
 | `src/platform/windows/wfp.rs` | Windows Filtering Platform implementation. |
 | `src/platform/windows/process_events.rs` | Windows ETW process-start notifications. |
@@ -215,7 +226,7 @@ Windows is the currently implemented backend. Future Linux and macOS implementat
 
 - Rust, stable MSVC toolchain.
 - `eframe` and `egui` for the desktop interface.
-- `windows-sys` for WFP, Windows IP Helper, and ETW.
+- `windows-sys` for WFP, Windows IP Helper, ETW, SCM and registry access.
 - `reqwest` and `rustls` for HTTPS.
 - `sysinfo` for process enumeration and termination.
 - `serde` and `serde_json` for configuration.
@@ -241,6 +252,7 @@ The requests use fresh HTTPS connections and bypass the system HTTP proxy. IPv4 
 - [NotifyIpInterfaceChange](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-notifyipinterfacechange)
 - [NotifyUnicastIpAddressChange](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-notifyunicastipaddresschange)
 - [ETW Process Events](https://learn.microsoft.com/en-us/windows/desktop/ETW/process-v2)
+- [Windows service recovery actions](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-sc_action)
 
 ## Local data and configuration
 
@@ -256,20 +268,27 @@ Version 0.1.0 profiles load with an empty adapter field. The trusted interface m
 
 ## Recovery
 
-The normal way to disable protection is through the toggle in **Overview**. Wait until the protection rules are removed and **Protection disabled** appears.
+Protection runs in a Windows Service installed at `%ProgramFiles%\DefendTClod\DefendTClod.Service.exe`. Service registration and the active protection journal are stored under the DefendTClod service registry key. The GUI submits requests through an administrator/System-restricted registry key. The service opens when protection is enabled; Windows also starts it on boot so an interrupted recovery can be completed.
 
-If a profile fails to load, the application crashes, or blocking rules remain on the system:
+The recovery sequence is automatic when the controller exits unexpectedly or the protection engine reports a critical error. If the service process itself terminates unexpectedly, Windows Service Recovery executes `--service-recover` in a separate process.
 
-1. Exit all DefendTClod instances using the system tray menu. If the application is unresponsive or cannot exit because of a cleanup error, end the DefendTClod process using Task Manager before running the recovery command.
-2. Open PowerShell or Windows Terminal with administrator privileges.
-3. Navigate to the folder containing `DefendTClod.exe`.
-4. Run:
+1. Revoke temporary network permits and retain persistent blocking rules.
+2. Close protected applications and observed descendants, including process identities recorded before a crash.
+3. Confirm that the protected processes have exited.
+4. Remove DefendTClod WFP filters and legacy firewall rules.
+5. Report recovery to the desktop interface and terminate the service. When the interface is still running, it exits after reporting recovery.
+
+A VPN disconnection is handled as an ordinary protection event. It keeps protection enabled and waits for the approved IP to return. If recovery cannot confirm process termination, blocking rules are retained until cleanup can succeed.
+
+For normal use, turn off the Protection switch to release network restrictions without closing running applications. Select **Exit** in the tray to close protected applications and clear the rules before quitting.
+
+The emergency command remains available as a backup from an elevated terminal, including when the window is unresponsive:
 
 ```powershell
 .\DefendTClod.exe --reset-protection
 ```
 
-This command removes filters in DefendTClod's own WFP sublayer and legacy Windows Firewall rules in the `DefendTClod` group. If the configuration file is readable, the saved protection flag is set to `false`. Profiles are preserved. A Windows message box reports the result.
+The command stops the protection service, completes recovery, removes the application's own rules, and clears the saved protection flag. Profiles are preserved.
 
 ## Build and testing
 
@@ -285,44 +304,43 @@ Run the tests from an elevated terminal because the executable includes an admin
 
 ```powershell
 cargo test --release --locked
-cargo test --release --locked -- --ignored --test-threads=1
+$env:DEFENDTCLOD_TEST_SERVICE_EXE = (Resolve-Path .\target\release\defendtclod.exe).Path
+cargo test --release --locked -- --ignored --test-threads=1 --skip elevated_surfshark_disconnect
 ```
 
-### Verified in version 0.3.0
+The elevated tests require that no DefendTClod service is already installed. They install and remove a temporary service and exercise disposable executable copies. Run the optional manual VPN test only on a test system with Surfshark connected:
+
+```powershell
+cargo test --release --locked -- --ignored --nocapture --test-threads=1 elevated_surfshark_disconnect
+```
+
+Disconnect and reconnect the VPN when the test prints its instructions. The test compares public IP responses without logging the actual addresses. It uses public IP verification endpoints and disposable executables; it does not protect or terminate the user's normal applications.
+
+### Verification results for 0.4.0
 
 | Test | Result |
 | --- | --- |
-| Unit tests for IP observations, network generations, process matching, profile compatibility, and WFP filter identifiers | 7 passed |
-| Windows network event subscriptions and delivery of an ETW process-start event | Passed |
-| WFP filter installation, actual rejection of a disposable executable's local TCP connection, continued blocking of an untrusted route, and filter removal | Passed |
-| Desktop GUI startup | Verified |
-| System tray close, minimize, restore, and Exit actions | Verified |
-| Safe tray Exit with a temporary protected executable: blocked before exit, disabled state saved, TCP connection available afterward | Passed |
-| GUI shutdown with idle monitoring enabled | Passed |
-| Windows shutdown after use of DefendTClod | Requires further verification |
-| Successful application traffic through the user's specific verified VPN | Requires testing |
-| Measured blocking and process-exit latency during a sudden VPN disconnection | Requires testing |
-| Leak testing of existing TCP/UDP connections during network transitions | Requires testing |
+| Unit tests, including process-tree termination | 8 passed |
+| Windows network event subscriptions and ETW delivery | Passed |
+| WFP blocking, trusted-interface policy, helper extension, and rule removal | Passed |
+| Automatic recovery after forced GUI-controller termination | ~202 ms |
+| Normal tray-style service exit and immediate restart | Passed |
+| SCM-triggered recovery after forced service termination | 1.61–2.11 s |
+| Surfshark WireGuard disconnect: network event to reported blocked status | ~71 ms |
+| Surfshark WireGuard disconnect: network event to fixture process exit | ~228 ms |
+| Public IP requests during the Surfshark test | 45 approved responses, 0 unapproved responses, 66 failed or blocked attempts |
+| Surfshark reconnect to approved IP | Allowed |
 
-The integration tests use a disposable executable and a local test server. The created protection filters are removed after the tests. The tests do not disconnect the user's VPN or terminate real protected applications.
-
-### Real-world VPN test plan
-
-1. Connect the VPN and verify the selected profile.
-2. Use a disposable test executable that repeatedly sends network requests to a controlled server.
-3. Record the original connection and public IP on the receiving side.
-4. Disconnect the VPN, change the network route, and reconnect.
-5. Check whether any requests reach the server with an unapproved public IP, and measure the time between VPN loss, WFP blocking, and process termination.
-6. Repeat for IPv4, IPv6, new and existing TCP/UDP connections, unexpected DefendTClod termination, and VPN recovery.
+These are observations from one Windows test session, rather than guaranteed response times. The blocked-status measurement includes service reporting latency. The public IP test exercises repeated new HTTPS connections, including IPv6 attempts; it does not establish zero packet leakage in every network transition or configuration.
 
 ## Limitations and roadmap
 
-- DefendTClod currently runs its protection worker inside the desktop process. Hiding the window in the tray keeps this process running. A separate Windows Service and automatic startup have yet to be implemented. If the desktop process unexpectedly terminates while protected, persistent WFP filters remain, while monitoring and process termination stop.
-- System-level filtering targets the selected executable's full path. Additional child processes with different executable paths, delegated network traffic, proxy processes, and system DNS requests require separate consideration.
-- HTTP/SOCKS proxies and browser VPN extensions without a tunnel network adapter require a different protection design.
-- A VPN provider can change the public IP without producing a local Windows network event. In that case, detection time depends on HTTPS verification.
-- WFP filtering uses the ALE layers. Real-world VPN packet-leak testing, interactions with other network filters, and behavior of established connections still require further validation.
-- Early-boot protection before the Windows Base Filtering Engine (BFE) initializes has yet to be verified.
+- WFP filters apply to executable identities. Observed application-local helper executables are added to the policy after discovery, and the same executable identity is filtered across its instances. A newly launched, previously unknown child may send traffic before discovery. Explicitly add known helper executable paths to the profile when network isolation is required from their first connection.
+- Descendants are tracked using process identity and parent relationships, with a recovery journal. Processes that start and detach before observation, delegated traffic, external proxy processes, or system DNS requests require additional protection mechanisms.
+- A VPN provider can change the external IP without producing a local Windows network event. Detection then depends on HTTPS verification.
+- HTTP/SOCKS proxies and browser VPN extensions without a tunnel interface require a different design.
+- Packet-level validation of existing TCP/UDP connections, repeated drop/reconnect scenarios, other VPN providers, and early-boot behavior remains future work.
+- Recovery preserves blocking if protected-process termination cannot be confirmed. External firewall or VPN kill-switch rules are managed by their respective products.
 
-Upcoming work includes a dedicated Windows Service, real-world VPN leak and latency testing, expanded related-process protection, and Windows automatic startup.
+
 

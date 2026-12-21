@@ -288,6 +288,20 @@ impl Policy {
         })
     }
 
+    pub fn extend(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+        self.block()?;
+        self.engine.transaction(|| {
+            for path in paths {
+                for layer in 0..LAYERS.len() {
+                    self.engine.delete(&block_key(path, layer))?;
+                    self.engine.add(path, layer, None, true)?;
+                }
+            }
+            Ok(())
+        })?;
+        self.apps.extend_from_slice(paths);
+        Ok(())
+    }
     pub fn block(&mut self) -> Result<(), String> {
         if let Some(session) = self.permits.as_mut() {
             session.close()?;
@@ -432,6 +446,7 @@ mod tests {
     #[test]
     #[ignore]
     fn elevated_policy_roundtrip() {
+        use std::os::windows::process::CommandExt;
         use std::{
             io::{Read, Write},
             net::TcpListener,
@@ -453,8 +468,12 @@ mod tests {
             &fixture,
         )
         .unwrap();
+        let helper =
+            fixture.with_file_name(format!("defendtclod-wfp-helper-{}.exe", std::process::id()));
+        std::fs::copy(&fixture, &helper).unwrap();
         struct Cleanup {
             fixture: PathBuf,
+            helper: PathBuf,
             policy: Option<Policy>,
         }
         impl Drop for Cleanup {
@@ -463,10 +482,12 @@ mod tests {
                     let _ = policy.disarm();
                 }
                 let _ = std::fs::remove_file(&self.fixture);
+                let _ = std::fs::remove_file(&self.helper);
             }
         }
         let mut cleanup = Cleanup {
             fixture: fixture.clone(),
+            helper: helper.clone(),
             policy: None,
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -505,8 +526,9 @@ mod tests {
             flag: stopped,
             worker: Some(server),
         };
-        let can_connect = || {
-            Command::new(&fixture)
+        let can_connect = |path: &Path| {
+            Command::new(path)
+                .creation_flags(0x08000000)
                 .args([
                     "--noproxy",
                     "*",
@@ -524,14 +546,27 @@ mod tests {
                 .success()
         };
         assert!(
-            can_connect(),
+            can_connect(&fixture),
             "isolated fixture must connect before blocking"
         );
         cleanup.policy = Some(Policy::arm(&[fixture.clone()]).expect("persistent WFP block"));
         assert!(
-            !can_connect(),
+            !can_connect(&fixture),
             "persistent WFP block must stop the fixture's TCP connection"
         );
+        assert!(
+            can_connect(&helper),
+            "unregistered helper should initially connect"
+        );
+        let start = std::time::Instant::now();
+        cleanup
+            .policy
+            .as_mut()
+            .unwrap()
+            .extend(&[helper.clone()])
+            .expect("extend WFP policy to helper");
+        println!("WFP helper block installed in {:?}", start.elapsed());
+        assert!(!can_connect(&helper), "helper policy must reject traffic");
         let adapters = super::super::network::adapters().expect("enumerate network interfaces");
         if let Some(adapter) = adapters
             .iter()
@@ -544,7 +579,7 @@ mod tests {
                 .allow(adapter.interface_id, true)
                 .expect("dynamic interface permit");
             assert!(
-                !can_connect(),
+                !can_connect(&fixture),
                 "trusted adapter permit must not open the loopback route"
             );
             println!("Verified dynamic interface permit and rejection of nontrusted route.");
@@ -562,7 +597,7 @@ mod tests {
             .disarm()
             .expect("remove persistent block");
         assert!(
-            can_connect(),
+            can_connect(&fixture),
             "fixture must reconnect after removal of WFP rules"
         );
         if let Some(adapter) = adapters
@@ -572,12 +607,12 @@ mod tests {
             let fence = ProbeFence::new(adapter.interface_id, true)
                 .expect("restrict the IP probe to the trusted route");
             assert!(
-                !can_connect(),
+                !can_connect(&fixture),
                 "the probe's own receive filter must reject an untrusted connection"
             );
             drop(fence);
             assert!(
-                can_connect(),
+                can_connect(&fixture),
                 "temporary probe filters must disappear on close"
             );
         }

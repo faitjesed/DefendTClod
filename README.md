@@ -18,6 +18,7 @@ DefendTClod protects selected applications, such as Claude Desktop and ChatGPT, 
 - [Recovery](#recovery)
 - [Build and testing](#build-and-testing)
 - [Limitations and roadmap](#limitations-and-roadmap)
+- [License](#license)
 
 ## Features
 
@@ -342,5 +343,6 @@ These are observations from one Windows test session, rather than guaranteed res
 - Packet-level validation of existing TCP/UDP connections, repeated drop/reconnect scenarios, other VPN providers, and early-boot behavior remains future work.
 - Recovery preserves blocking if protected-process termination cannot be confirmed. External firewall or VPN kill-switch rules are managed by their respective products.
 
+## License
 
-
+DefendTClod is licensed under the [MIT License](LICENSE).

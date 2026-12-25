@@ -152,9 +152,57 @@ pub fn version_candidates(path: &Path) -> Vec<PathBuf> {
 }
 // Resolve only recognizable installation layouts. Never substitute an EXE
 // solely because another running program happens to have the same filename.
+fn updated_claude_code(path: &Path) -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        .join(r"Claude-Data\claude_pzs8sxrjxfjjc\claude-code");
+    let mut parts = path.strip_prefix(&root).ok()?.components();
+    let version = parts.next()?.as_os_str().to_str()?;
+    let hash = parts.next()?.as_os_str().to_str()?;
+    if !parts.next()?.as_os_str().eq_ignore_ascii_case("claude.exe")
+        || parts.next().is_some()
+        || !claude_build_hash(hash)
+    {
+        return None;
+    }
+    let old = app_version(&format!("app-{version}"))?;
+    let mut candidates = fs::read_dir(root)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let version = app_version(&format!("app-{}", entry.file_name().to_str()?))?;
+            (version >= old).then_some((version, entry.path()))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|first, second| second.0.cmp(&first.0));
+    for (_, directory) in candidates {
+        let matches = fs::read_dir(directory)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter(|entry| entry.file_name().to_str().is_some_and(claude_build_hash))
+            .map(|entry| entry.path().join("claude.exe"))
+            .filter(|candidate| candidate.is_file())
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [] => continue,
+            [candidate] => return Some(candidate.clone()),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn claude_build_hash(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 pub fn updated_executable(path: &Path) -> Option<PathBuf> {
     if path.is_file() || !is_executable(path) {
         return None;
+    }
+    if let Some(replacement) = updated_claude_code(path) {
+        return Some(replacement);
     }
     let package_dir = path.ancestors().find(|ancestor| {
         ancestor

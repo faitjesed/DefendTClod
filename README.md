@@ -16,11 +16,43 @@ A VPN with a Windows tunnel adapter is required. WireGuard, OpenVPN and TUN adap
 
 ## How protection works
 
-The Windows service installs Windows Filtering Platform (WFP) blocking rules for the selected executable paths and recognized WindowsApps package identities. It grants temporary access on the trusted interface and verified IP address family after two matching public IP checks.
+### 1. Block first, then verify the VPN
 
-On a network change, the service revokes temporary permissions and requires fresh verification. It monitors protected process starts while access is blocked. After the approved connection is verified again, you can reopen the protected apps. If protection is interrupted by a crash or restart, recovery attempts to close protected processes before clearing the rules.
+When you enable protection, the Windows service saves a recovery record and installs persistent Windows Filtering Platform (WFP) rules for the selected executable paths and recognized WindowsApps package identities. These rules default to blocking IPv4 and IPv6 connections for the protected apps.
 
-Closing or minimizing the window keeps the app in the system tray. Turning protection off removes its network restrictions and leaves the selected apps running. Choosing **Exit** from the tray closes protected apps before removing the rules.
+The service checks the public IP with fresh HTTPS requests restricted to the trusted VPN adapter. It requires two matching observations made after the blocking rules were installed and under the current network configuration. It then installs temporary permits scoped to the trusted interface and the approved IP address family.
+
+### 2. Revoke access when the network changes
+
+Windows reports changes to routes, interfaces and local IP addresses. The service invalidates the previous observations and revokes temporary permits. A verification request started before the change cannot authorize the new connection. WFP independently blocks connections that fail the trusted-interface condition while the service handles the event.
+
+```mermaid
+flowchart TD
+    A[Windows reports a network change] --> B[Invalidate the previous IP verification]
+    B --> C[Revoke temporary WFP permits]
+    C --> D[Close protected processes]
+    C --> E[Check the public IP through the trusted adapter]
+    E --> F{Two fresh checks match the approved IP?}
+    F -->|Yes| G[Restore temporary permits]
+    F -->|No| H[Keep apps blocked and retry verification]
+    H --> E
+```
+
+### 3. Handle relaunches and app updates
+
+While access is blocked, the service listens for process starts through Event Tracing for Windows (ETW) and backs it up with a periodic process scan. It matches full executable paths, tracks observed descendants, and can extend WFP coverage to discovered helper executables in the application’s directory.
+
+For recognized WindowsApps packages, WFP can match the package identity across versions. The service also looks for updated executable paths in supported installation layouts and updates its rules when it discovers a replacement. Once the approved VPN connection is verified again, you can reopen the protected apps.
+
+### 4. Recover from an interruption
+
+Persistent blocking rules survive a service crash, while the temporary permits disappear with the service’s WFP session. Windows Service Recovery can run cleanup in a separate process. The service also checks its recovery record on startup after an interrupted shutdown. Recovery closes the protected processes before clearing the blocking rules. If it cannot confirm that those processes have exited, the blocking rules stay in place.
+
+| Action | Result |
+| --- | --- |
+| Close or minimize the window | The app stays in the system tray and protection continues. |
+| Turn off protection | DefendTClod removes its rules and leaves the selected apps running. |
+| Choose **Exit** from the tray | DefendTClod closes the protected apps, removes its rules, and exits after cleanup succeeds. |
 
 ## Limitations and privacy
 

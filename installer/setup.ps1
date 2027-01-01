@@ -72,6 +72,7 @@ try {
     $shortcut = $shell.CreateShortcut($shortcutPath)
     $shortcut.TargetPath = $app
     $shortcut.WorkingDirectory = $installDir
+    $shortcut.IconLocation = "$app,0"
     $shortcut.Save()
 
     [void](New-Item -Path $registry -Force)

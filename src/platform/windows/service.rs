@@ -1015,6 +1015,34 @@ pub fn reset() -> Result<(), String> {
     platform::reset_own_rules()
 }
 
+pub fn uninstall() -> Result<(), String> {
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+    reset()?;
+    let _exclusive = Exclusive::acquire()?;
+    unsafe {
+        let manager = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+        if manager.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let service = OpenServiceW(manager, wide(NAME).as_ptr(), DELETE_ACCESS);
+        let open_error = std::io::Error::last_os_error();
+        CloseServiceHandle(manager);
+        if service.is_null() {
+            return match open_error.raw_os_error() {
+                Some(1060 | 1072) => Ok(()),
+                _ => Err(open_error.to_string()),
+            };
+        }
+        let deleted = DeleteService(service);
+        let delete_error = std::io::Error::last_os_error();
+        CloseServiceHandle(service);
+        if deleted == 0 && delete_error.raw_os_error() != Some(1072) {
+            return Err(delete_error.to_string());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1511,6 +1539,22 @@ mod tests {
             std::fs::read(&source).unwrap()
         );
         println!("Idle protection service update and restore succeeded");
+
+        uninstall().unwrap();
+        unsafe {
+            let manager = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+            assert!(!manager.is_null());
+            let service = OpenServiceW(manager, wide(NAME).as_ptr(), SERVICE_QUERY_STATUS);
+            let error = std::io::Error::last_os_error().raw_os_error();
+            if !service.is_null() {
+                CloseServiceHandle(service);
+            }
+            CloseServiceHandle(manager);
+            assert!(service.is_null());
+            assert_eq!(error, Some(1060));
+        }
+        uninstall().unwrap();
+        println!("Protection service deleted and a repeated removal succeeded");
     }
     #[test]
     #[ignore = "manual Surfshark disconnect/reconnect; requires administrator rights"]

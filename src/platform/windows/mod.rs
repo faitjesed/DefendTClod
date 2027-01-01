@@ -28,5 +28,6 @@ pub(crate) use wfp::{remove_blocks, Policy, ProbeFence};
 mod service;
 pub(crate) use service::{
     dispatch as dispatch_service, journal_active_profile, journal_processes,
-    recover as recover_service, reset as reset_service, ServiceGuard,
+    recover as recover_service, reset as reset_service, uninstall as uninstall_service,
+    ServiceGuard,
 };

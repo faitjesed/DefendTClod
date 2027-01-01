@@ -52,7 +52,7 @@ DefendTClod protects selected applications, such as Claude Desktop and ChatGPT, 
 
 ### Configuration
 
-1. Open `DefendTClod.exe` and approve the Windows UAC prompt.
+1. Run the Windows setup and open **DefendTClod** from the Start menu. If using the portable build, open `DefendTClod.exe` directly. Approve the Windows UAC prompt.
 2. Connect your VPN to the desired server.
 3. Open **Profiles** and create or select a profile.
 4. Under **Trusted VPN adapter**, select the network interface used by your VPN. The dropdown provides the adapter description.
@@ -314,6 +314,17 @@ cargo build --release --locked
 ```
 
 The compiled executable is located at `target\release\defendtclod.exe`.
+
+### Windows installer
+
+Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build.ps1`
+to build the x64 setup EXE in `target\installer`. The setup installs the app
+in Program Files and adds a Start menu shortcut and a Windows Apps entry.
+The protection service is installed when protection is first enabled.
+
+To uninstall, exit DefendTClod from the tray and remove it from **Settings →
+Apps**. The uninstaller runs protection recovery, removes the Windows service
+and installed files, and preserves local profiles.
 
 ### Isolated integration tests
 

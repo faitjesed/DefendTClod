@@ -1,6 +1,7 @@
 # Rust build artifacts
 /target/
 /DefendTClod.exe
+/DefendTClod-*-x64-Setup.exe
 
 # IDE
 /.idea/

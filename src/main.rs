@@ -41,6 +41,21 @@ fn main() -> eframe::Result<()> {
         });
         return Ok(());
     }
+    if std::env::args().any(|arg| arg == "--uninstall-service") {
+        let Some(_instance) = platform::acquire() else {
+            std::process::exit(1);
+        };
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            platform::uninstall_service().map_err(std::io::Error::other)?;
+            core::config::Config::disable_after_reset(&platform::profiles_path())?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            platform::show_message(&format!("Could not uninstall DefendTClod: {error}"));
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let Some(_instance) = platform::acquire() else {
         return Ok(());
     };

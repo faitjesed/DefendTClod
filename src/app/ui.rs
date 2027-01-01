@@ -9,12 +9,12 @@ use eframe::egui::{
 };
 use std::{net::IpAddr, path::PathBuf, time::Duration};
 
-const BACKGROUND: Color32 = Color32::from_rgb(20, 23, 26);
-const SIDEBAR: Color32 = Color32::from_rgb(23, 28, 30);
-const SURFACE: Color32 = Color32::from_rgb(29, 35, 38);
-const BORDER: Color32 = Color32::from_rgb(48, 56, 59);
+const BACKGROUND: Color32 = Color32::from_rgb(14, 19, 27);
+const SIDEBAR: Color32 = Color32::from_rgb(18, 24, 34);
+const SURFACE: Color32 = Color32::from_rgb(23, 31, 43);
+const BORDER: Color32 = Color32::from_rgb(43, 55, 71);
 const TEXT: Color32 = Color32::from_rgb(243, 244, 242);
-pub const MUTED: Color32 = Color32::from_rgb(156, 168, 173);
+pub const MUTED: Color32 = Color32::from_rgb(159, 174, 193);
 const TEAL: Color32 = Color32::from_rgb(88, 215, 190);
 const INK: Color32 = Color32::from_rgb(12, 35, 31);
 const GREEN: Color32 = Color32::from_rgb(79, 228, 145);
@@ -92,7 +92,7 @@ pub fn configure(ctx: &egui::Context) {
     visuals.widgets.inactive.bg_fill = SURFACE;
     visuals.widgets.inactive.weak_bg_fill = SURFACE;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 53, 55);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(33, 48, 62);
     visuals.widgets.hovered.weak_bg_fill = visuals.widgets.hovered.bg_fill;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(80, 110, 108));
     visuals.widgets.active.bg_fill = Color32::from_rgb(36, 76, 69);
@@ -172,8 +172,8 @@ fn card() -> Frame {
     Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(10)
-        .inner_margin(14)
+        .corner_radius(12)
+        .inner_margin(16)
 }
 fn primary(text: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).color(INK).strong())
@@ -281,10 +281,21 @@ fn navigation(ui: &mut Ui, page: Page, selected: bool) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::click());
     if selected || response.hovered() {
-        let color = if selected { TEAL } else { SURFACE };
+        let color = if selected {
+            Color32::from_rgb(25, 55, 60)
+        } else {
+            SURFACE
+        };
         ui.painter().rect_filled(rect, 8.0, color);
     }
-    let color = if selected { INK } else { MUTED };
+    if selected {
+        let marker = Rect::from_center_size(
+            rect.left_center() + Vec2::new(2.0, 0.0),
+            Vec2::new(3.0, 18.0),
+        );
+        ui.painter().rect_filled(marker, 2.0, TEAL);
+    }
+    let color = if selected { TEAL } else { MUTED };
     let icon_rect = Rect::from_min_size(
         rect.left_center() + Vec2::new(14.0, -11.0),
         Vec2::splat(22.0),
@@ -297,7 +308,9 @@ fn navigation(ui: &mut Ui, page: Page, selected: bool) -> bool {
         FontId::proportional(16.0),
         color,
     );
-    response.clicked()
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 fn toggle(ui: &mut Ui, active: bool) -> bool {
@@ -315,12 +328,24 @@ fn toggle(ui: &mut Ui, active: bool) -> bool {
     };
     ui.painter()
         .circle_filled(egui::pos2(x, rect.center().y), 10.0, Color32::WHITE);
-    response.clicked()
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if active {
+            "Disable protection"
+        } else {
+            "Enable protection"
+        })
+        .clicked()
 }
 
 fn status_info(status: Option<&Status>) -> (&'static str, &'static str, Color32, Color32) {
     match status {
-        Some(Status::Allowed) => ("Protection active", "Required IP confirmed", TEAL, SURFACE),
+        Some(Status::Allowed) => (
+            "Protection active",
+            "Approved public IP verified",
+            TEAL,
+            Color32::from_rgb(20, 47, 49),
+        ),
         Some(Status::Blocked) => (
             "Applications blocked",
             "Connection unverified",
@@ -506,18 +531,24 @@ impl App {
             .fill(fill)
             .stroke(Stroke::new(
                 1.0_f32,
-                if active && matches!(status, Some(Status::Blocked | Status::Error(_))) {
-                    color
+                if active {
+                    color.gamma_multiply(0.55)
                 } else {
                     BORDER
                 },
             ))
-            .corner_radius(10)
-            .inner_margin(15)
+            .corner_radius(14)
+            .inner_margin(18)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    shield(ui, 48.0, color, status == Some(&Status::Allowed));
+                    Frame::new()
+                        .fill(color.gamma_multiply(0.12))
+                        .corner_radius(12)
+                        .inner_margin(7)
+                        .show(ui, |ui| {
+                            shield(ui, 39.0, color, status == Some(&Status::Allowed));
+                        });
                     ui.add_space(7.0);
                     ui.vertical(|ui| {
                         ui.label(bold(title, 23.0));
@@ -606,7 +637,7 @@ impl App {
                 ui.set_min_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
                 Frame::new()
-                    .fill(Color32::from_rgb(34, 41, 44))
+                    .fill(Color32::from_rgb(29, 40, 54))
                     .corner_radius(CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 })
                     .inner_margin(Margin::symmetric(14, 6))
                     .show(ui, |ui| {
@@ -1292,7 +1323,7 @@ impl eframe::App for App {
                     shield(ui, 28.0, TEAL, true);
                     ui.label(bold("DefendTClod", 17.0));
                 });
-                ui.add_space(24.0);
+                ui.add_space(30.0);
                 for page in [
                     Page::Overview,
                     Page::Profiles,
@@ -1344,12 +1375,12 @@ impl eframe::App for App {
             .frame(
                 Frame::new()
                     .fill(BACKGROUND)
-                    .inner_margin(Margin::symmetric(24, 18)),
+                    .inner_margin(Margin::symmetric(25, 20)),
             )
             .show(ctx, |ui| {
-                ui.label(bold(self.page.label(), 31.0));
-                ui.label(RichText::new(self.page.subtitle()).size(16.0).color(MUTED));
-                ui.add_space(11.0);
+                ui.label(bold(self.page.label(), 33.0));
+                ui.label(RichText::new(self.page.subtitle()).size(15.0).color(MUTED));
+                ui.add_space(15.0);
                 egui::ScrollArea::vertical()
                     .id_salt(self.page)
                     .auto_shrink([false, false])

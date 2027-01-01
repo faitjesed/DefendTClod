@@ -52,7 +52,9 @@ try {
         exit 0
     }
 
-    if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Missing or invalid package version.' }
+    if ($Version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$') {
+        throw 'Missing or invalid package version.'
+    }
     $source = Join-Path $PSScriptRoot 'DefendTClod.exe'
     if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw 'The installer payload is missing.' }
     [void](New-Item -ItemType Directory -Path $installDir -Force)

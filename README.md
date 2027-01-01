@@ -2,7 +2,7 @@
 
 DefendTClod is a Windows kill switch for selected applications. It lets them connect only through the VPN adapter configured in their profile, after confirming the approved public IP address. If verification fails or Windows reports a network change, DefendTClod revokes network access and closes the protected processes.
 
-**0.5.0 Beta · Windows 10/11 x64 · MIT**
+**0.5.1-beta · Windows 10/11 x64 · MIT**
 
 ## Install and configure
 

@@ -27,7 +27,8 @@ internal static class Bootstrap
             Extract("LICENSE", directory);
             string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
             string powerShell = Path.Combine(windows, @"System32\WindowsPowerShell\v1.0\powershell.exe");
-            string version = Assembly.GetExecutingAssembly().GetName().Version.ToString(3);
+            string version = Assembly.GetExecutingAssembly()
+                .GetCustomAttribute<AssemblyInformationalVersionAttribute>().InformationalVersion;
             using (Process setup = Process.Start(new ProcessStartInfo
             {
                 FileName = powerShell,
